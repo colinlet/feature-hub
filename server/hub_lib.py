@@ -435,7 +435,9 @@ def load_config(path: Path) -> dict[str, Any]:
     # Any mapped viewer is readable.
     text_extensions |= set(viewers.keys())
 
-    cursor_bin = normalize_dir_raw(data.get("cursorBin"))
+    editor_bin = normalize_dir_raw(data.get("grokBuildBin")) or normalize_dir_raw(
+        data.get("cursorBin")
+    )
     index_ignore_dirs = merge_index_ignore_dirs(data)
 
     return {
@@ -449,7 +451,8 @@ def load_config(path: Path) -> dict[str, Any]:
         "archive": dirs_resolved["archive"],
         "tools": dirs_resolved["tools"],
         "repo_roots": repo_roots_resolved,
-        "cursor_bin": cursor_bin or None,
+        "editor_bin": editor_bin or None,
+        "cursor_bin": editor_bin or None,  # compat alias
         "root_re": root_re,
         "root_pattern": pattern,
         "text_extensions": text_extensions,
@@ -1155,25 +1158,37 @@ def update_task_workspace(
     return public_task_workspace(config, root_id, kind)
 
 
-def resolve_cursor_bin(config: dict[str, Any] | None = None) -> str | None:
-    """Find the Cursor CLI for launching classic editor windows."""
+def resolve_editor_bin(config: dict[str, Any] | None = None) -> str | None:
+    """Find Grok Build / Cursor CLI for launching classic editor windows."""
     candidates: list[str] = []
     configured = None
     if config:
-        configured = config.get("cursor_bin") or config.get("cursorBin")
+        configured = (
+            config.get("editor_bin")
+            or config.get("grokBuildBin")
+            or config.get("cursor_bin")
+            or config.get("cursorBin")
+        )
     if configured:
         candidates.append(str(configured))
 
-    which = shutil.which("cursor")
-    if which:
-        candidates.append(which)
+    for name in ("grok-build", "cursor"):
+        which = shutil.which(name)
+        if which:
+            candidates.append(which)
 
     home = Path.home()
     candidates.extend(
         [
+            "/Applications/Grok Build.app/Contents/Resources/app/bin/grok-build",
+            "/Applications/Grok Build.app/Contents/Resources/app/bin/cursor",
+            str(home / "Applications/Grok Build.app/Contents/Resources/app/bin/grok-build"),
+            str(home / "Applications/Grok Build.app/Contents/Resources/app/bin/cursor"),
             "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
             str(home / "Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
+            "/usr/local/bin/grok-build",
             "/usr/local/bin/cursor",
+            str(home / ".local/bin/grok-build"),
             str(home / ".local/bin/cursor"),
         ]
     )
@@ -1197,6 +1212,9 @@ def resolve_cursor_bin(config: dict[str, Any] | None = None) -> str | None:
     return None
 
 
+resolve_cursor_bin = resolve_editor_bin
+
+
 def open_task_in_cursor(
     config: dict[str, Any],
     root_id: str,
@@ -1211,25 +1229,28 @@ def open_task_in_cursor(
     target = ws if ws.is_file() else root_path
     target_s = str(target.resolve())
 
-    cursor_bin = resolve_cursor_bin(config)
-    if not cursor_bin:
+    editor_bin = resolve_editor_bin(config)
+    if not editor_bin:
         raise ValueError(
-            "未找到 Cursor CLI。请在 Cursor 中执行 “Shell Command: Install 'cursor' command in PATH”，"
-            "或在 hub.config.json 设置 cursorBin 为可执行文件路径"
-            "（例如 /Applications/Cursor.app/Contents/Resources/app/bin/cursor）"
+            "未找到 Grok Build CLI。"
+            "请在 Grok Build 中执行 “Shell Command: Install 'grok-build' command in PATH”，"
+            "或在 hub.config.json 设置 grokBuildBin 为可执行文件路径"
+            "（例如 /Applications/Grok Build.app/Contents/Resources/app/bin/grok-build）"
         )
 
     subprocess.Popen(  # noqa: S603
-        [cursor_bin, "--classic", target_s],
+        [editor_bin, "--classic", target_s],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    bin_name = Path(editor_bin).name
     return {
         "ok": True,
         "opened": target_s,
-        "method": "cursor --classic",
-        "cursorBin": cursor_bin,
+        "method": f"{bin_name} --classic",
+        "editorBin": editor_bin,
+        "cursorBin": editor_bin,  # compat
         "root": root_id,
         "rootKind": kind,
     }

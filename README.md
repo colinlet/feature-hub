@@ -34,7 +34,7 @@
 
 - **Python 3.10+**（仅标准库，无需 pip 依赖）
 - macOS / Linux（启动脚本为 bash；Windows 可自行用 `python3 server/hub_server.py`）
-- 可选：已安装 [Cursor](https://cursor.com) CLI（设置 → Shell Command: Install `cursor` in PATH），用于「用 Cursor 打开」
+- 可选：已安装 Grok Build CLI（Shell Command: Install `grok-build` in PATH），用于「用 Grok Build 打开」；也兼容 Cursor CLI / 旧配置 `cursorBin`
 
 ## Quick start
 
@@ -102,9 +102,9 @@ examples/demo-workspace
 ## Usage tips
 
 - 首页：筛选全部 / 进行中 / 已完成，新建 task，刷新索引  
-- 任务根：编辑 Workspace folders、用 Cursor 打开（`cursor --classic`）  
+- 任务根：编辑 Workspace folders、用 Grok Build 打开（`grok-build --classic`）  
 - 阅读：Markdown 目录、代码/JSON 预览；顶栏语言切换（中/EN）  
-- 「用 Cursor 打开」需要本机可找到 Cursor CLI；也可在配置中设 `cursorBin`
+- 「用 Grok Build 打开」会自动探测 `Grok Build.app`；也可设 `grokBuildBin`（兼容旧 `cursorBin`）
 
 ## Layout
 

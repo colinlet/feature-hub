@@ -6,6 +6,7 @@
   "knowledge": "~/knowledge",
   "archive": "~/workspace/archive",
   "tools": "~/toolbox",
+  "grokBuildBin": "",
   "taskPattern": "^\\d{2}-.+",
   "indexIgnore": [
     "node_modules",

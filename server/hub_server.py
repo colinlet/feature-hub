@@ -319,7 +319,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/task/open-cursor":
+        if path in ("/api/task/open-cursor", "/api/task/open-editor"):
             try:
                 result = open_task_in_cursor(
                     self.config,
