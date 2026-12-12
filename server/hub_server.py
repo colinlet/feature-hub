@@ -15,6 +15,7 @@ from typing import Any
 
 from hub_lib import (
     ASSET_EXTENSIONS,
+    PREVIEW_EXTENSIONS,
     ROOT_KIND_STATUS,
     create_task,
     entries_to_tasks,
@@ -130,10 +131,51 @@ class Handler(BaseHTTPRequestHandler):
         mime, _ = mimetypes.guess_type(str(target))
         self._send(HTTPStatus.OK, target.read_bytes(), mime or "application/octet-stream")
 
+    def _serve_preview(self, path: str) -> None:
+        """Serve task files so HTML pages can load with relative assets."""
+        # /preview/<kind>/<root>/<rel...>
+        parts = [urllib.parse.unquote(p) for p in path.strip("/").split("/") if p]
+        if len(parts) < 3 or parts[0] != "preview":
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not found")
+            return
+        kind_raw = parts[1]
+        root_id = parts[2]
+        rel = "/".join(parts[3:])
+        if not rel:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "path required")
+            return
+        root_kind = "archive" if kind_raw == "archive" else "workspace"
+        root_path, resolved_kind = find_root(self.config, root_id, root_kind)
+        if root_path is None or resolved_kind is None:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "unknown folder")
+            return
+        target = safe_join(root_path, rel)
+        if target is None or not target.is_file():
+            self._send_error_json(HTTPStatus.NOT_FOUND, "file not found")
+            return
+        suffix = target.suffix.lower()
+        if suffix not in PREVIEW_EXTENSIONS:
+            self._send_error_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "not a previewable file")
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        if suffix in {".html", ".htm"}:
+            mime = "text/html; charset=utf-8"
+        elif suffix == ".json":
+            mime = "application/json; charset=utf-8"
+        elif suffix == ".js" or suffix == ".mjs" or suffix == ".cjs":
+            mime = "text/javascript; charset=utf-8"
+        elif suffix == ".css":
+            mime = "text/css; charset=utf-8"
+        self._send(HTTPStatus.OK, target.read_bytes(), mime or "application/octet-stream")
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+
+        if path.startswith("/preview/"):
+            self._serve_preview(path)
+            return
 
         if path == "/api/config":
             self._send_json(public_config(self.config))
@@ -449,17 +491,44 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global WEB_DIR, TASKS_INDEX
+
     parser = argparse.ArgumentParser(description="Feature Hub local reader")
     parser.add_argument(
         "--config",
         default=str(REPO_ROOT / "hub.config.json"),
         help="path to hub.config.json",
     )
+    parser.add_argument(
+        "--web-dir",
+        default=None,
+        help="static web root (default: <repo>/web)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="writable data dir for tasks.json (default: <web-dir>/data)",
+    )
     args = parser.parse_args()
 
     config_path = Path(args.config).expanduser().resolve()
     if not config_path.is_file():
         raise SystemExit(f"config not found: {config_path}")
+
+    web_dir = Path(args.web_dir).expanduser().resolve() if args.web_dir else (REPO_ROOT / "web")
+    if not web_dir.is_dir():
+        raise SystemExit(f"web-dir not found: {web_dir}")
+    if not (web_dir / "index.html").is_file():
+        raise SystemExit(f"web-dir missing index.html: {web_dir}")
+
+    if args.data_dir:
+        data_dir = Path(args.data_dir).expanduser().resolve()
+    else:
+        data_dir = web_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    WEB_DIR = web_dir
+    TASKS_INDEX = data_dir / "tasks.json"
 
     config = load_config(config_path)
     Handler.config = config
@@ -485,6 +554,8 @@ def main() -> None:
     print(f"  knowledge: {config['knowledge']}", flush=True)
     print(f"  archive:   {config['archive']}", flush=True)
     print(f"  tools:     {config['tools']}", flush=True)
+    print(f"  web-dir:   {WEB_DIR}", flush=True)
+    print(f"  data-dir:  {data_dir}", flush=True)
     print(f"  roots:     {len(roots)}", flush=True)
     print(f"  index:     {TASKS_INDEX if indexed else '(live scan)'}", flush=True)
     print(f"  viewers:   {len(config['viewers'])}", flush=True)

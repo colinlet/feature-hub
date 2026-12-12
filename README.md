@@ -105,6 +105,7 @@ examples/demo-workspace
 - 任务根：编辑 Workspace folders、用 Grok Build 打开（`grok-build --classic`）  
 - 阅读：Markdown 目录、代码/JSON 预览；顶栏语言切换（中/EN）  
 - 「用 Grok Build 打开」会自动探测 `Grok Build.app`；也可设 `grokBuildBin`（兼容旧 `cursorBin`）
+- `.html` 在浏览列表显示「↗ 预览」，新标签打开 `/preview/...`（相对 JSON/CSS/JS 可加载）
 
 ## Layout
 

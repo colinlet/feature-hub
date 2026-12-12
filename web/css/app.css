@@ -17,6 +17,8 @@
   --chip-json-fg: #0369a1;
   --chip-code-bg: #e2e8f0;
   --chip-code-fg: #334155;
+  --chip-html-bg: #ffedd5;
+  --chip-html-fg: #c2410c;
   --chip-file-bg: #f1f5f9;
   --chip-file-fg: #64748b;
   --danger: #a33b2d;
@@ -610,6 +612,20 @@ input {
 .file-row .icon.type-code {
   background: var(--chip-code-bg);
   color: var(--chip-code-fg);
+}
+
+.file-row .icon.type-html {
+  background: var(--chip-html-bg);
+  color: var(--chip-html-fg);
+}
+
+.file-row.is-preview {
+  text-decoration: none;
+}
+
+.file-row.is-preview .tag {
+  color: var(--chip-html-fg);
+  font-weight: 500;
 }
 
 .file-row .icon.type-file {

@@ -34,13 +34,20 @@ if [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" ]]; then
   echo "         do not expose this service on untrusted networks." >&2
 fi
 
+LOG_DIR="${HOME}/.feature-hub/logs"
+SERVER_LOG="${LOG_DIR}/server.log"
+mkdir -p "$LOG_DIR"
+
 echo "Starting Feature Hub..."
 echo "  config: $CONFIG"
 echo "  open:   $URL"
+echo "  log:    $SERVER_LOG"
 
 # Open browser shortly after bind (best-effort, macOS).
 if command -v open >/dev/null 2>&1; then
   (sleep 0.4 && open "$URL") >/dev/null 2>&1 &
 fi
 
+# Mirror stdout/stderr to ~/.feature-hub/logs/server.log (same path as macOS app).
+exec > >(tee -a "$SERVER_LOG") 2>&1
 exec python3 "$ROOT/server/hub_server.py" --config "$CONFIG"

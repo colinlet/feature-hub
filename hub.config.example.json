@@ -95,8 +95,10 @@
       "language": "css"
     },
     ".html": {
-      "type": "code",
-      "language": "xml"
+      "type": "html"
+    },
+    ".htm": {
+      "type": "html"
     },
     ".sh": {
       "type": "code",

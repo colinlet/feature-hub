@@ -60,7 +60,8 @@ DEFAULT_VIEWERS: dict[str, dict[str, str]] = {
     ".js": {"type": "code", "language": "javascript"},
     ".ts": {"type": "code", "language": "typescript"},
     ".css": {"type": "code", "language": "css"},
-    ".html": {"type": "code", "language": "xml"},
+    ".html": {"type": "html"},
+    ".htm": {"type": "html"},
     ".sh": {"type": "code", "language": "bash"},
     ".rs": {"type": "code", "language": "rust"},
     ".go": {"type": "code", "language": "go"},
@@ -85,7 +86,31 @@ ASSET_EXTENSIONS = {
     ".ico",
 }
 
-VALID_VIEWER_TYPES = {"markdown", "json", "code", "plain"}
+VALID_VIEWER_TYPES = {"markdown", "json", "code", "plain", "html"}
+
+# Files served under /preview/... (HTML pages + relative assets).
+PREVIEW_EXTENSIONS = ASSET_EXTENSIONS | {
+    ".html",
+    ".htm",
+    ".css",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".json",
+    ".map",
+    ".txt",
+    ".xml",
+    ".wasm",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".mp3",
+    ".mp4",
+    ".webm",
+    ".pdf",
+}
 
 DIR_KEYS = ("workspace", "knowledge", "archive", "tools")
 

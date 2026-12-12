@@ -124,6 +124,8 @@
   "file.items": "{count} 项",
   "file.meta": "{md} md · {files} 文件",
   "file.unsupported": "暂不支持预览此文件类型",
+  "file.previewTag": "↗ 预览",
+  "file.openPreview": "在新标签页打开页面",
   "reader.outline": "目录",
   "reader.outlineEmpty": "本文无标题",
   "reader.outlineCollapse": "折叠目录",

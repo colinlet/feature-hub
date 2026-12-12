@@ -487,6 +487,14 @@
     )}/${encodePath(path)}`;
   }
 
+  /** Absolute URL for HTML page preview (new tab; relative assets work). */
+  function previewHref(root, path, kind = "workspace") {
+    const k = normalizeKind(kind);
+    const rootSeg = encodeURIComponent(decodePathSegment(root));
+    const fileSeg = encodePath(path);
+    return `/preview/${encodeURIComponent(k)}/${rootSeg}/${fileSeg}`;
+  }
+
   function parseRoute() {
     const hash = (location.hash || "#/").replace(/^#/, "") || "/";
     const segs = hash.split("/").filter(Boolean).map(decodePathSegment);
@@ -656,32 +664,52 @@
         });
       } else {
         const viewerType = entry.viewer?.type || (entry.markdown ? "markdown" : "");
+        const isHtml = viewerType === "html";
         const icon =
           viewerType === "markdown"
             ? "MD"
             : viewerType === "json"
               ? "JSON"
-              : viewerType === "code"
-                ? "CODE"
-                : entry.readable
-                  ? "TXT"
-                  : "FILE";
+              : isHtml
+                ? "HTML"
+                : viewerType === "code"
+                  ? "CODE"
+                  : entry.readable
+                    ? "TXT"
+                    : "FILE";
         const typeClass =
           viewerType === "markdown"
             ? "type-md"
             : viewerType === "json"
               ? "type-json"
-              : viewerType === "code"
-                ? "type-code"
-                : "type-file";
-        btn.className = `file-row ${entry.type}${
+              : isHtml
+                ? "type-html"
+                : viewerType === "code"
+                  ? "type-code"
+                  : "type-file";
+        const right = isHtml ? t("file.previewTag") : formatSize(entry.size);
+        const rowClass = `file-row ${entry.type}${
           viewerType === "markdown" ? " md" : viewerType ? ` viewer-${viewerType}` : ""
-        }`;
-        const right = formatSize(entry.size);
-        btn.innerHTML = `
+        }${isHtml ? " is-preview" : ""}`;
+        const inner = `
           <span class="icon ${typeClass}">${icon}</span>
           <span class="name">${escapeHtml(entry.name)}</span>
           <span class="tag">${escapeHtml(right)}</span>`;
+
+        if (isHtml && entry.readable) {
+          const link = document.createElement("a");
+          link.className = rowClass;
+          link.href = previewHref(browseState.root, entry.path, kind);
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.title = t("file.openPreview");
+          link.innerHTML = inner;
+          fileList.appendChild(link);
+          continue;
+        }
+
+        btn.className = rowClass;
+        btn.innerHTML = inner;
         btn.addEventListener("click", () => {
           if (!entry.readable) {
             alert(t("file.unsupported"));
@@ -1232,6 +1260,10 @@
       renderOutlinePlaceholder();
     } else if (viewer.type === "code") {
       renderCodeDocument(data.content, viewer.language || "plaintext");
+      renderOutlinePlaceholder();
+    } else if (viewer.type === "html") {
+      // List opens live preview in a new tab; hash /read shows source.
+      renderCodeDocument(data.content, "xml");
       renderOutlinePlaceholder();
     } else {
       readerEl.className = "reader plain";

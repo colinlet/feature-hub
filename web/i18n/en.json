@@ -124,6 +124,8 @@
   "file.items": "{count} items",
   "file.meta": "{md} md · {files} files",
   "file.unsupported": "This file type cannot be previewed",
+  "file.previewTag": "↗ Preview",
+  "file.openPreview": "Open page in a new tab",
   "reader.outline": "Contents",
   "reader.outlineEmpty": "No headings",
   "reader.outlineCollapse": "Collapse contents",

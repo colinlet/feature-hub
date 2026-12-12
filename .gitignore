@@ -20,3 +20,7 @@ web/data/tasks.json
 *.swo
 .idea/
 .vscode/
+
+# macOS packaging (also ignored via macos/.gitignore)
+macos/.cache/
+macos/dist/
