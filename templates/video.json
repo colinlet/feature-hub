@@ -1,0 +1,15 @@
+{
+    "id": "video",
+    "label": "视频制作",
+    "description": "视频制作。",
+    "artifact": "video",
+    "presets": {
+      "knowledge": {
+        "root":"~/knowledge",
+        "includes": ["laravel-framework", "aaa", "bbb"]
+      },
+      "toolbox": ["~/toolbox"],
+      "repository": ["~/repository", "~/Github/laravel"]
+    }
+  }
+  

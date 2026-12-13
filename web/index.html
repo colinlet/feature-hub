@@ -43,6 +43,15 @@
           >
             已完成
           </button>
+          <button
+            type="button"
+            class="btn compact nav-filter"
+            id="filterDeletedBtn"
+            data-filter="deleted"
+            data-i18n="nav.deleted"
+          >
+            已删除
+          </button>
           <button type="button" class="btn primary compact" id="newTaskBtn" data-i18n="nav.new">新建</button>
           <button type="button" class="btn ghost compact" id="refreshIndexBtn" data-i18n="nav.refresh">
             刷新
@@ -173,7 +182,7 @@
         </header>
         <form class="settings-form" id="settingsForm">
           <p class="settings-hint" data-i18n="settings.hint">
-            配置本地目录。Workspace 必须已存在；其余目录可不存在，可先保存路径。
+            配置进行中的 task 根目录（Workspace）。目录必须已存在。其余路径请编辑 hub.config.json。
           </p>
           <div class="settings-fields" id="settingsFields"></div>
           <p class="settings-error" id="settingsError" hidden></p>
@@ -213,6 +222,14 @@
         <form class="settings-form" id="newTaskForm">
           <div class="settings-fields">
             <div class="settings-field">
+              <label data-i18n="newTask.template">模板</label>
+              <div class="field-help" data-i18n="newTask.templateHelp">
+                选择模板后将按 presets 把 knowledge includes 软链到任务根，并写入 workspace folders
+              </div>
+              <div class="template-list" id="newTaskTemplates" role="radiogroup"></div>
+              <div class="field-status" id="newTaskTemplateStatus"></div>
+            </div>
+            <div class="settings-field">
               <label for="newTaskName" data-i18n="newTask.name">任务名</label>
               <input
                 id="newTaskName"
@@ -226,31 +243,6 @@
                 placeholder="例如：接入支付回调"
               />
               <div class="field-status" id="newTaskPreview">预览：—</div>
-            </div>
-            <div class="settings-field">
-              <label data-i18n="newTask.repos">关联代码仓库</label>
-              <div class="field-help" data-i18n="newTask.reposHelp">可选，支持添加多个本地目录</div>
-              <div class="repo-chips" id="newTaskRepos"></div>
-              <div class="field-row">
-                <input
-                  id="newTaskRepo"
-                  name="repo"
-                  type="text"
-                  spellcheck="false"
-                  autocomplete="off"
-                  data-i18n-placeholder="newTask.reposPlaceholder"
-                  placeholder="粘贴路径后回车添加，或浏览选择"
-                />
-                <button
-                  type="button"
-                  class="btn ghost nowrap"
-                  id="newTaskBrowseBtn"
-                  data-i18n="newTask.browse"
-                >
-                  浏览…
-                </button>
-              </div>
-              <div class="field-status" id="newTaskRepoStatus"></div>
             </div>
           </div>
           <p class="settings-error" id="newTaskError" hidden></p>
@@ -268,7 +260,7 @@
 
     <div class="settings-overlay" id="taskWsOverlay" hidden>
       <div
-        class="settings-dialog"
+        class="settings-dialog is-fullscreen"
         role="dialog"
         aria-modal="true"
         aria-labelledby="taskWsTitle"
@@ -331,42 +323,362 @@
 
     <div class="settings-overlay" id="taskGitOverlay" hidden>
       <div
-        class="settings-dialog task-git-dialog"
+        class="settings-dialog task-git-dialog is-fullscreen is-workbench"
+        id="taskGitDialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="taskGitTitle"
       >
+        <header class="settings-header task-git-header task-git-wb-header">
+          <div class="task-git-header-left">
+            <span class="task-git-repo-chip" id="taskGitRepoChip">—</span>
+            <span class="task-git-branch-pill" id="taskGitBranchPill">—</span>
+            <span class="task-git-track-meta" id="taskGitTrackMeta"></span>
+            <h2 id="taskGitTitle" class="visually-hidden" data-i18n="taskGit.title">Git 状态</h2>
+          </div>
+          <div class="task-git-header-right">
+            <button type="button" class="btn ghost compact" id="taskGitPullBtn" data-i18n="taskGit.pull">
+              拉取
+            </button>
+            <button type="button" class="btn ghost compact" id="taskGitPushBtn" data-i18n="taskGit.push">
+              推送
+            </button>
+            <button type="button" class="btn ghost compact" id="taskGitFetchBtn" data-i18n="taskGit.fetch">
+              抓取
+            </button>
+            <button type="button" class="btn ghost compact" id="taskGitRefreshBtn" data-i18n="taskGit.refresh">
+              刷新
+            </button>
+            <div class="task-git-more-wrap">
+              <button type="button" class="btn ghost compact" id="taskGitMoreBtn" data-i18n="taskGit.more">
+                更多 ▾
+              </button>
+              <div class="task-git-more-menu" id="taskGitMoreMenu" hidden>
+                <button type="button" data-act="create" data-i18n="taskGit.createBranch">从分支创建…</button>
+                <button type="button" data-act="reset" data-i18n="taskGit.resetToSelected">重置到选中提交…</button>
+                <button type="button" data-act="rebase" data-i18n="taskGit.rebase">变基…</button>
+                <button type="button" class="is-danger" data-act="force" data-i18n="taskGit.forcePush">强推…</button>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="icon-btn"
+              id="taskGitCloseBtn"
+              data-i18n-title="taskGit.close"
+              data-i18n-aria="taskGit.close"
+              title="关闭"
+              aria-label="关闭"
+            >
+              ×
+            </button>
+          </div>
+        </header>
+        <div class="settings-form task-git-body task-git-wb-body">
+          <div class="task-git-rebase-banner" id="taskGitRebaseBanner" hidden>
+            <span id="taskGitRebaseBannerText">Rebase 冲突</span>
+            <div class="task-git-rebase-banner-actions">
+              <button type="button" class="btn ghost compact" id="taskGitRebaseAbortBtn">中止</button>
+              <button type="button" class="btn primary compact" id="taskGitRebaseContinueBtn">
+                已解决，继续
+              </button>
+            </div>
+          </div>
+          <div class="task-git-wb-layout" id="taskGitWorkbench">
+            <aside class="task-git-sidebar" id="taskGitSidebar">
+              <div class="task-git-side-scroll task-git-scroll">
+                <div class="task-git-side-section" data-section="repos">
+                  <button type="button" class="task-git-side-head" data-section-toggle="repos">
+                    <span class="task-git-side-head-main">
+                      <span class="task-git-side-icon" aria-hidden="true">
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+                          <path d="M2.5 4.5h11v8.5H2.5z" />
+                          <path d="M2.5 4.5 4 2.5h3l1.5 2" />
+                        </svg>
+                      </span>
+                      <span data-i18n="taskGit.sidebar.repos">仓库</span>
+                    </span>
+                    <span class="task-git-side-caret" data-caret>▾</span>
+                  </button>
+                  <div class="task-git-side-list" id="taskGitRepoList"></div>
+                </div>
+                <div class="task-git-side-section" data-section="branches">
+                  <button type="button" class="task-git-side-head" data-section-toggle="branches">
+                    <span class="task-git-side-head-main">
+                      <span class="task-git-side-icon" aria-hidden="true">
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+                          <circle cx="4.5" cy="3.5" r="1.6" />
+                          <circle cx="4.5" cy="12.5" r="1.6" />
+                          <circle cx="11.5" cy="8" r="1.6" />
+                          <path d="M4.5 5.2v5.6M4.5 8h5.4" />
+                        </svg>
+                      </span>
+                      <span data-i18n="taskGit.sidebar.branches">分支</span>
+                    </span>
+                    <span class="task-git-side-caret" data-caret>▾</span>
+                  </button>
+                  <div class="task-git-side-list" id="taskGitBranchList"></div>
+                </div>
+                <div class="task-git-side-section" data-section="remotes">
+                  <button type="button" class="task-git-side-head" data-section-toggle="remotes">
+                    <span class="task-git-side-head-main">
+                      <span class="task-git-side-icon" aria-hidden="true">
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+                          <path d="M4.2 11.2a3 3 0 0 1 .2-5.9 3.6 3.6 0 0 1 6.9.6A2.6 2.6 0 0 1 12 11.2Z" />
+                        </svg>
+                      </span>
+                      <span data-i18n="taskGit.sidebar.remotes">远端</span>
+                    </span>
+                    <span class="task-git-side-caret" data-caret>▾</span>
+                  </button>
+                  <div class="task-git-side-list" id="taskGitRemoteList"></div>
+                </div>
+              </div>
+            </aside>
+            <div
+              class="task-git-splitter is-vertical"
+              id="taskGitSidebarSplitter"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize sidebar"
+              tabindex="0"
+            ></div>
+
+            <section class="task-git-main" id="taskGitMain">
+              <div class="task-git-pending-bar" aria-hidden="true"></div>
+              <div class="task-git-history-split" id="taskGitHistorySplit">
+                <div class="task-git-history-table-wrap" id="taskGitHistoryWrap">
+                  <div class="task-git-history-head" id="taskGitHistoryHead">
+                    <div class="task-git-col">
+                      <span class="task-git-col-label" data-i18n="taskGit.col.description">说明</span>
+                      <div
+                        class="task-git-col-resizer"
+                        data-col="0"
+                        role="separator"
+                        aria-orientation="vertical"
+                        tabindex="0"
+                      ></div>
+                    </div>
+                    <div class="task-git-col">
+                      <span class="task-git-col-label" data-i18n="taskGit.col.commit">提交</span>
+                      <div
+                        class="task-git-col-resizer"
+                        data-col="1"
+                        role="separator"
+                        aria-orientation="vertical"
+                        tabindex="0"
+                      ></div>
+                    </div>
+                    <div class="task-git-col">
+                      <span class="task-git-col-label" data-i18n="taskGit.col.author">作者</span>
+                      <div
+                        class="task-git-col-resizer"
+                        data-col="2"
+                        role="separator"
+                        aria-orientation="vertical"
+                        tabindex="0"
+                      ></div>
+                    </div>
+                    <div class="task-git-col">
+                      <span class="task-git-col-label" data-i18n="taskGit.col.date">日期</span>
+                    </div>
+                  </div>
+                  <div class="task-git-commit-list task-git-scroll" id="taskGitCommitList" aria-label="Commits"></div>
+                </div>
+                <div
+                  class="task-git-splitter is-horizontal"
+                  id="taskGitHistorySplitter"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Resize history"
+                  tabindex="0"
+                ></div>
+                <div class="task-git-detail" id="taskGitDetail">
+                  <div class="task-git-work-detail" id="taskGitWorkDetail" hidden>
+                    <div class="task-git-diff-layout" id="taskGitDiffLayout">
+                      <aside class="task-git-file-list task-git-scroll" id="taskGitFileList" aria-label="Changed files"></aside>
+                      <div
+                        class="task-git-splitter is-vertical"
+                        id="taskGitSplitter"
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="Resize panels"
+                        tabindex="0"
+                      ></div>
+                      <div class="task-git-diff-pane" id="taskGitDiffPane">
+                        <div class="task-git-diff-path" id="taskGitDiffPath" hidden></div>
+                        <div class="task-git-diff-scroll task-git-scroll" id="taskGitDiffScroll"></div>
+                      </div>
+                    </div>
+                    <div class="task-git-commit-bar" id="taskGitCommitBar">
+                      <input
+                        type="text"
+                        class="task-git-commit-input"
+                        id="taskGitCommitMsg"
+                        maxlength="4000"
+                        placeholder="提交说明"
+                        autocomplete="off"
+                      />
+                      <button type="button" class="btn primary compact" id="taskGitCommitBtn" disabled>
+                        提交
+                      </button>
+                    </div>
+                  </div>
+                  <div class="task-git-commit-detail" id="taskGitCommitDetail"></div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div class="task-git-empty-state" id="taskGitEmptyState" hidden>
+            <p data-i18n="taskGit.noRepos">此任务 Workspace 中没有 Git 仓库</p>
+          </div>
+          <p class="settings-error" id="taskGitError" hidden></p>
+        </div>
+        <div class="task-git-branch-menu" id="taskGitBranchMenu" hidden>
+          <button type="button" data-act="checkout" data-i18n="taskGit.branchAct.checkout">检出</button>
+          <button type="button" data-act="rebase" data-i18n="taskGit.branchAct.rebase">变基到此…</button>
+          <button type="button" data-act="rename" data-i18n="taskGit.branchAct.rename">重命名…</button>
+          <button type="button" class="is-danger" data-act="delete" data-i18n="taskGit.branchAct.delete">
+            删除…
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-overlay task-git-sub-overlay" id="taskGitCreateOverlay" hidden>
+      <div
+        class="settings-dialog task-git-create-dialog"
+        id="taskGitCreatePanel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="taskGitCreateTitle"
+      >
         <header class="settings-header">
-          <h2 id="taskGitTitle" data-i18n="taskGit.title">Git 状态</h2>
+          <h2 id="taskGitCreateTitle" data-i18n="taskGit.createBranch">从分支创建…</h2>
           <button
             type="button"
             class="icon-btn"
-            id="taskGitCloseBtn"
-            data-i18n-title="taskGit.close"
-            data-i18n-aria="taskGit.close"
-            title="关闭"
-            aria-label="关闭"
+            id="taskGitCreateCloseBtn"
+            data-i18n-title="taskGit.createCancel"
+            data-i18n-aria="taskGit.createCancel"
+            title="取消"
+            aria-label="取消"
           >
             ×
           </button>
         </header>
-        <div class="settings-form task-git-body">
-          <p class="settings-hint" data-i18n="taskGit.hint">
-            仅显示 Git 仓库。点击分支可切换到本仓其它本地分支（有未提交改动时不可切换）。
-          </p>
-          <div class="task-git-list" id="taskGitList"></div>
-          <p class="settings-error" id="taskGitError" hidden></p>
-          <footer class="settings-footer">
-            <button type="button" class="btn ghost" id="taskGitRefreshBtn" data-i18n="taskGit.refresh">
-              刷新
-            </button>
-            <button type="button" class="btn primary" id="taskGitDoneBtn" data-i18n="taskGit.close">
-              关闭
-            </button>
-          </footer>
+        <div class="settings-form task-git-create-form">
+          <label class="task-git-field">
+            <span data-i18n="taskGit.createBase">基于</span>
+            <select id="taskGitCreateBase"></select>
+          </label>
+          <label class="task-git-field">
+            <span data-i18n="taskGit.createName">新分支名</span>
+            <input
+              type="text"
+              id="taskGitCreateName"
+              maxlength="200"
+              spellcheck="false"
+              autocomplete="off"
+              data-i18n-placeholder="taskGit.createNamePlaceholder"
+              placeholder="feat/new-branch"
+            />
+          </label>
+          <label class="task-git-check">
+            <input type="checkbox" id="taskGitCreateCheckout" checked />
+            <span data-i18n="taskGit.createCheckout">创建后切换</span>
+          </label>
         </div>
+        <footer class="settings-footer">
+          <button type="button" class="btn ghost" id="taskGitCreateCancelBtn" data-i18n="taskGit.createCancel">
+            取消
+          </button>
+          <button type="button" class="btn primary" id="taskGitCreateConfirmBtn" data-i18n="taskGit.createConfirm">
+            创建分支
+          </button>
+        </footer>
       </div>
     </div>
+
+    <div class="settings-overlay task-git-sub-overlay" id="taskGitResetOverlay" hidden>
+      <div
+        class="settings-dialog task-git-create-dialog"
+        id="taskGitResetPanel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="taskGitResetTitle"
+      >
+        <header class="settings-header">
+          <h2 id="taskGitResetTitle" data-i18n="taskGit.resetToSelected">重置到选中提交…</h2>
+          <button
+            type="button"
+            class="icon-btn"
+            id="taskGitResetCloseBtn"
+            data-i18n-title="taskGit.createCancel"
+            data-i18n-aria="taskGit.createCancel"
+            title="取消"
+            aria-label="取消"
+          >
+            ×
+          </button>
+        </header>
+        <div class="settings-form task-git-create-form">
+          <div class="task-git-reset-summary" id="taskGitResetSummary"></div>
+          <p class="task-git-reset-hint" data-i18n="taskGit.resetSoftHint">
+            将撤回到该提交，其间改动保留为未提交（已暂存）。
+          </p>
+        </div>
+        <footer class="settings-footer">
+          <button type="button" class="btn ghost" id="taskGitResetCancelBtn" data-i18n="taskGit.createCancel">
+            取消
+          </button>
+          <button type="button" class="btn primary" id="taskGitResetConfirmBtn" data-i18n="taskGit.resetConfirmBtn">
+            确认重置
+          </button>
+        </footer>
+      </div>
+    </div>
+
+    <div class="settings-overlay task-git-sub-overlay" id="taskGitRebaseOverlay" hidden>
+      <div
+        class="settings-dialog task-git-create-dialog"
+        id="taskGitRebasePanel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="taskGitRebaseTitle"
+      >
+        <header class="settings-header">
+          <h2 id="taskGitRebaseTitle" data-i18n="taskGit.rebase">变基…</h2>
+          <button
+            type="button"
+            class="icon-btn"
+            id="taskGitRebaseCloseBtn"
+            data-i18n-title="taskGit.createCancel"
+            data-i18n-aria="taskGit.createCancel"
+            title="取消"
+            aria-label="取消"
+          >
+            ×
+          </button>
+        </header>
+        <div class="settings-form task-git-create-form">
+          <label class="task-git-field">
+            <span data-i18n="taskGit.rebaseOnto">变基到</span>
+            <select id="taskGitRebaseOnto"></select>
+          </label>
+        </div>
+        <footer class="settings-footer">
+          <button type="button" class="btn ghost" id="taskGitRebaseCancelBtn" data-i18n="taskGit.createCancel">
+            取消
+          </button>
+          <button type="button" class="btn primary" id="taskGitRebaseConfirmBtn" data-i18n="taskGit.rebaseStart">
+            开始变基
+          </button>
+        </footer>
+      </div>
+    </div>
+
+    <div class="task-git-toast" id="taskGitToast" hidden role="status" aria-live="polite"></div>
 
     <div class="settings-overlay" id="fsPickerOverlay" hidden>
       <div

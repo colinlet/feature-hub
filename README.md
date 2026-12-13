@@ -45,14 +45,14 @@ cd feature-hub
 # 1) 生成本机配置（不要提交 hub.config.json）
 cp hub.config.example.json hub.config.json
 
-# 2) 编辑路径：workspace 必须已存在；archive 可先建空目录
+# 2) 编辑路径：workspace 必须已存在；其余路径可先手改 hub.config.json
 #    默认约定：
-#      workspace → ~/workspace
+#      workspace → ~/workspace（也可在 Web / App 设置里改）
 #      knowledge → ~/knowledge
-#      archive   → ~/workspace/archive
 #      tools     → ~/toolbox
+#      repoRoots → []（本地仓库候选池；手改配置）
 #    knowledge / tools 目录可稍后创建或 clone 物料仓后再挂
-mkdir -p ~/workspace ~/workspace/archive ~/knowledge ~/toolbox
+mkdir -p ~/workspace ~/knowledge ~/toolbox
 
 # 3) 启动（默认 http://127.0.0.1:9527 ）
 ./start-feature-hub.sh
@@ -81,17 +81,48 @@ examples/demo-workspace
 
 | 字段 | 说明 |
 | --- | --- |
-| `workspace` | 进行中的 task 根目录（**必须已存在**） |
-| `archive` | 已完成 / 归档 task 目录 |
-| `knowledge` | 领域知识根目录 |
-| `tools` | 工具箱根目录 |
-| `repoRoots` | 本地代码仓候选路径列表（可选） |
+| `workspace` | task 根目录（**必须已存在**；可在 Web / App **设置**里改） |
+| `knowledge` | 领域知识根目录（手改配置；模板 presets 可覆盖） |
+| `tools` | 工具箱根目录（手改配置） |
+| `repoRoots` | 本地代码仓候选路径列表（可选；手改配置；「编辑 Workspace」候选池） |
 | `taskPattern` | task 目录名正则，默认 `^\d{2}-.+`（如 `01-接入支付`） |
 | `host` / `port` | 服务监听地址，默认 `127.0.0.1:9527` |
 
-任务目录约定：`编号-名称`（两位数编号）。新建 task 会生成 `main.code-workspace`（含性能向预设 settings）。
+任务目录约定：`编号-名称`（两位数编号）。每个 task 根下有 **`task.json`** 元数据：
 
-也可在 Web **设置**里修改目录路径并保存。
+```json
+{ "status": "active", "template": "feature" }
+```
+
+- `status`：`active` \| `done` \| `deleted`（软删：目录保留，默认列表隐藏）  
+- `template`：创建时选用的模板 id（可选；旧任务可能没有）  
+
+已废弃独立 `archive/` 目录：进行中/已完成都住在 `workspace/`，用状态字段区分。
+
+新建 task **必须选择模板**（`templates/*.json`），创建时按 presets 初始化：
+
+1. `knowledge`：在 task 根下建立 `<include> → <root>/<include>` 软链（扁平，无外层 `knowledge/` 目录）  
+2. `toolbox` / `repository`：写入 `main.code-workspace` 的 folders（任务根 → toolbox → repository）  
+3. 写入 `task.json`（`status: active`，`template: <id>`）  
+4. 源路径不存在时跳过并返回 `warnings`，不阻断创建  
+
+从旧版 `archive/` 迁移：
+
+```bash
+python3 scripts/migrate-archive-to-task-json.py
+./build-feature-hub.sh
+```
+
+Web / App **设置**目前只支持修改 `workspace`；`knowledge` / `tools` / `repoRoots` 请直接编辑 `hub.config.json`（改完需重启服务）。
+
+### Task templates
+
+| 文件 | 说明 |
+| --- | --- |
+| `templates/feature.json` | 功能迭代（artifact: code） |
+| `templates/video.json` | 视频制作（artifact: video） |
+
+模板字段：`id` / `label` / `description` / `artifact` / `presets.knowledge` / `presets.toolbox` / `presets.repository`。
 
 ## Security
 
@@ -101,7 +132,7 @@ examples/demo-workspace
 
 ## Usage tips
 
-- 首页：筛选全部 / 进行中 / 已完成，新建 task，刷新索引  
+- 首页：筛选全部 / 进行中 / 已完成，按模板新建 task，刷新索引  
 - 任务根：编辑 Workspace folders、用 Grok Build 打开（`grok-build --classic`）  
 - 阅读：Markdown 目录、代码/JSON 预览；顶栏语言切换（中/EN）  
 - 「用 Grok Build 打开」会自动探测 `Grok Build.app`；也可设 `grokBuildBin`（兼容旧 `cursorBin`）
@@ -112,6 +143,7 @@ examples/demo-workspace
 ```text
 hub.config.example.json   # 配置模板
 hub.config.json           # 本机配置（不提交）
+templates/                # 新建 task 模板（presets）
 server/                   # Python HTTP API + 静态资源服务
 web/                      # 前端
 examples/demo-workspace/  # 最小示例 workspace

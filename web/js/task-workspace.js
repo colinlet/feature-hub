@@ -103,7 +103,7 @@
 
   async function open(opts = {}) {
     root = String(opts.root || "");
-    kind = opts.kind === "archive" ? "archive" : "workspace";
+    kind = "workspace";
     if (!root) return;
     setError("");
     folders = [];
@@ -177,7 +177,7 @@
 
   async function openInCursor(opts = {}) {
     const r = String(opts.root || "");
-    const k = opts.kind === "archive" ? "archive" : "workspace";
+    const k = "workspace";
     if (!r) throw new Error(t("taskWs.openFailed"));
     return api("/api/task/open-cursor", {
       method: "POST",

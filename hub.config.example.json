@@ -4,7 +4,6 @@
   "workspace": "~/workspace",
   "repoRoots": [],
   "knowledge": "~/knowledge",
-  "archive": "~/workspace/archive",
   "tools": "~/toolbox",
   "grokBuildBin": "",
   "taskPattern": "^\\d{2}-.+",

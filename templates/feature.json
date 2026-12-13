@@ -1,0 +1,14 @@
+{
+  "id": "feature",
+  "label": "功能迭代",
+  "description": "在已有代码仓上功能迭代；产物是代码变更。",
+  "artifact": "code",
+  "presets": {
+    "knowledge": {
+      "root":"~/knowledge",
+      "includes": ["laravel-framework", "aaa", "bbb"]
+    },
+    "toolbox": ["~/toolbox"],
+    "repository": ["~/repository"]
+  }
+}

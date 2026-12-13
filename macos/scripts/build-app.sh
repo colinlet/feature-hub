@@ -79,6 +79,10 @@ rsync -a --delete \
   "$ROOT/web/" "$RESOURCES/web/"
 mkdir -p "$RESOURCES/web/data"
 
+rsync -a --delete \
+  --exclude '.DS_Store' \
+  "$ROOT/templates/" "$RESOURCES/templates/"
+
 cp "$ROOT/hub.config.example.json" "$RESOURCES/hub.config.example.json"
 rsync -a --delete "$RUNTIME_SRC/" "$RESOURCES/python/"
 

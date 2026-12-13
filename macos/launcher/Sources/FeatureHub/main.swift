@@ -1,7 +1,7 @@
 import AppKit
-import WebKit
+@preconcurrency import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate {
     var window: NSWindow?
     var webView: WKWebView?
     let server = ServerProcess()
@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let webView = WKWebView(frame: window.contentView?.bounds ?? .zero)
         webView.autoresizingMask = [.width, .height]
+        webView.uiDelegate = self
         window.contentView = webView
         self.webView = webView
         self.window = window
@@ -200,6 +201,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.alertStyle = .critical
         alert.runModal()
         NSApp.terminate(nil)
+    }
+
+    // MARK: - WKUIDelegate (window.alert / confirm / prompt)
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = window?.title ?? "Feature Hub"
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        if let host = window ?? NSApp.mainWindow {
+            alert.beginSheetModal(for: host) { _ in
+                completionHandler()
+            }
+        } else {
+            alert.runModal()
+            completionHandler()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = window?.title ?? "Feature Hub"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let host = window ?? NSApp.mainWindow
+        if let host {
+            alert.beginSheetModal(for: host) { response in
+                completionHandler(response == .alertFirstButtonReturn)
+            }
+        } else {
+            completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = window?.title ?? "Feature Hub"
+        alert.informativeText = prompt
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        let host = window ?? NSApp.mainWindow
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            completionHandler(response == .alertFirstButtonReturn ? field.stringValue : nil)
+        }
+        if let host {
+            alert.beginSheetModal(for: host, completionHandler: finish)
+        } else {
+            finish(alert.runModal())
+        }
     }
 }
 

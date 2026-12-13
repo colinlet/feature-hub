@@ -16,24 +16,42 @@ from typing import Any
 from hub_lib import (
     ASSET_EXTENSIONS,
     PREVIEW_EXTENSIONS,
-    ROOT_KIND_STATUS,
     create_task,
     entries_to_tasks,
     find_root,
     list_dir,
     list_fs_dirs,
+    list_templates,
     list_workspace_roots,
     load_config,
     next_task_info,
     open_task_in_cursor,
     public_config,
+    public_template_summary,
     public_task_workspace,
+    read_task_meta,
     read_tasks_index,
     resolve_viewer,
     safe_join,
+    task_git_branch_create,
+    task_git_branch_delete,
+    task_git_branch_rename,
+    task_git_branches,
+    task_git_changes,
     task_git_checkout,
+    task_git_commit,
+    task_git_diff,
+    task_git_discard_file,
+    task_git_discard_hunk,
+    task_git_fetch,
+    task_git_pull,
+    task_git_push,
+    task_git_push_force,
+    task_git_rebase,
+    task_git_reset,
     task_git_status,
     update_dir_paths,
+    update_task_status,
     update_task_workspace,
     validate_dir_path,
     validate_repo_roots,
@@ -83,9 +101,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
         indexed_ws = str(index.get("workspace") or "")
         if indexed_ws and indexed_ws != str(self.config["workspace"]):
-            return None
-        indexed_archive = str(index.get("archive") or "")
-        if indexed_archive and indexed_archive != str(self.config["archive"]):
             return None
         entries = index.get("entries")
         if isinstance(entries, list):
@@ -144,8 +159,7 @@ class Handler(BaseHTTPRequestHandler):
         if not rel:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "path required")
             return
-        root_kind = "archive" if kind_raw == "archive" else "workspace"
-        root_path, resolved_kind = find_root(self.config, root_id, root_kind)
+        root_path, resolved_kind = find_root(self.config, root_id, kind_raw)
         if root_path is None or resolved_kind is None:
             self._send_error_json(HTTPStatus.NOT_FOUND, "unknown folder")
             return
@@ -203,6 +217,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return
 
+        if path == "/api/templates":
+            templates = [
+                public_template_summary(item) for item in list_templates(self.config)
+            ]
+            self._send_json({"templates": templates})
+            return
+
         if path == "/api/fs/ls":
             raw = (query.get("path") or [""])[0]
             try:
@@ -231,6 +252,58 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
+        if path == "/api/task/git-changes":
+            root_id, _, root_kind = self._resolve_root(query)
+            folder_path = (query.get("path") or [""])[0]
+            try:
+                self._send_json(
+                    task_git_changes(
+                        self.config,
+                        root_id,
+                        folder_path,
+                        root_kind=root_kind or None,
+                    )
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        if path == "/api/task/git-diff":
+            root_id, _, root_kind = self._resolve_root(query)
+            folder_path = (query.get("path") or [""])[0]
+            file_path = (query.get("file") or [""])[0]
+            try:
+                self._send_json(
+                    task_git_diff(
+                        self.config,
+                        root_id,
+                        folder_path,
+                        file_path,
+                        root_kind=root_kind or None,
+                    )
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        if path == "/api/task/git-branches":
+            root_id, _, root_kind = self._resolve_root(query)
+            folder_path = (query.get("path") or [""])[0]
+            ref = (query.get("ref") or [""])[0] or None
+            try:
+                self._send_json(
+                    task_git_branches(
+                        self.config,
+                        root_id,
+                        folder_path,
+                        ref=ref,
+                        root_kind=root_kind or None,
+                    )
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
         if path == "/api/ls":
             root_id, root_path, root_kind = self._resolve_root(query)
             rel = (query.get("path") or [""])[0]
@@ -246,15 +319,17 @@ class Handler(BaseHTTPRequestHandler):
                 if target == root_path
                 else target.relative_to(root_path).as_posix()
             )
-            self._send_json(
-                {
-                    "root": root_id,
-                    "rootKind": root_kind,
-                    "status": ROOT_KIND_STATUS.get(root_kind, "active"),
-                    "path": rel_out,
-                    "entries": list_dir(target, root_path, self.config),
-                }
-            )
+            meta = read_task_meta(root_path)
+            ls_payload: dict[str, Any] = {
+                "root": root_id,
+                "rootKind": root_kind,
+                "status": meta["status"],
+                "path": rel_out,
+                "entries": list_dir(target, root_path, self.config),
+            }
+            if meta.get("template"):
+                ls_payload["template"] = meta["template"]
+            self._send_json(ls_payload)
             return
 
         if path == "/api/file":
@@ -276,20 +351,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             text = target.read_text(encoding="utf-8", errors="replace")
             st = target.stat()
-            self._send_json(
-                {
-                    "root": root_id,
-                    "rootKind": root_kind,
-                    "status": ROOT_KIND_STATUS.get(root_kind, "active"),
-                    "path": target.relative_to(root_path).as_posix(),
-                    "name": target.name,
-                    "ext": suffix.lstrip("."),
-                    "viewer": viewer,
-                    "markdown": viewer.get("type") == "markdown",
-                    "mtimeNs": getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)),
-                    "content": text,
-                }
-            )
+            meta = read_task_meta(root_path)
+            file_payload: dict[str, Any] = {
+                "root": root_id,
+                "rootKind": root_kind,
+                "status": meta["status"],
+                "path": target.relative_to(root_path).as_posix(),
+                "name": target.name,
+                "ext": suffix.lstrip("."),
+                "viewer": viewer,
+                "markdown": viewer.get("type") == "markdown",
+                "mtimeNs": getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)),
+                "content": text,
+            }
+            if meta.get("template"):
+                file_payload["template"] = meta["template"]
+            self._send_json(file_payload)
             return
 
         if path == "/api/asset":
@@ -333,8 +410,7 @@ class Handler(BaseHTTPRequestHandler):
                 task = create_task(
                     self.config,
                     body.get("title"),
-                    body.get("repo"),
-                    repos=body.get("repos"),
+                    template=body.get("template"),
                     index_path=TASKS_INDEX,
                 )
             except ValueError as exc:
@@ -354,11 +430,28 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "generatedAt": payload.get("generatedAt"),
                     "workspace": payload.get("workspace"),
-                    "archive": payload.get("archive"),
                     "taskCount": len(payload.get("tasks") or []),
                     "entryCount": len(payload.get("entries") or []),
                 }
             )
+            return
+
+        if path == "/api/task/status":
+            try:
+                task = update_task_status(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    body.get("status"),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                    index_path=TASKS_INDEX,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            except OSError as exc:
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+                return
+            self._send_json({"task": task})
             return
 
         if path in ("/api/task/open-cursor", "/api/task/open-editor"):
@@ -389,6 +482,191 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(result)
             return
 
+        if path == "/api/task/git-branch-create":
+            try:
+                result = task_git_branch_create(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    str(body.get("name") or body.get("branch") or ""),
+                    base=body.get("base"),
+                    checkout=bool(body.get("checkout", True)),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-branch-delete":
+            try:
+                result = task_git_branch_delete(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    str(body.get("name") or body.get("branch") or ""),
+                    delete_remote=bool(body.get("deleteRemote") or body.get("remote")),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-branch-rename":
+            try:
+                result = task_git_branch_rename(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    str(body.get("oldName") or body.get("from") or body.get("name") or ""),
+                    str(body.get("newName") or body.get("to") or ""),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-fetch":
+            try:
+                result = task_git_fetch(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-pull":
+            try:
+                result = task_git_pull(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-push":
+            try:
+                result = task_git_push(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    force=bool(body.get("force")),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-push-force":
+            try:
+                result = task_git_push_force(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-reset":
+            try:
+                result = task_git_reset(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    str(body.get("commit") or body.get("ref") or ""),
+                    mode=str(body.get("mode") or "soft"),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-rebase":
+            try:
+                result = task_git_rebase(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    onto=body.get("onto"),
+                    action=str(body.get("action") or "start"),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-discard-hunk":
+            try:
+                result = task_git_discard_hunk(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    str(body.get("file") or ""),
+                    str(body.get("hunk") or ""),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-discard-file":
+            try:
+                result = task_git_discard_file(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    str(body.get("file") or ""),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
+        if path == "/api/task/git-commit":
+            try:
+                result = task_git_commit(
+                    self.config,
+                    str(body.get("root") or body.get("task") or ""),
+                    str(body.get("path") or ""),
+                    body.get("files"),
+                    body.get("message"),
+                    root_kind=body.get("kind") or body.get("rootKind"),
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            self._send_json(result)
+            return
+
         if path == "/api/config/validate":
             if "path" in body:
                 require_exists = bool(body.get("requireExists"))
@@ -401,7 +679,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             fields: dict[str, Any] = {}
-            for key in ("workspace", "knowledge", "archive", "tools"):
+            for key in ("workspace", "knowledge", "tools"):
                 if key in body:
                     fields[key] = validate_dir_path(
                         body.get(key),
@@ -543,16 +821,12 @@ def main() -> None:
         indexed
         and isinstance(indexed.get("entries"), list)
         and str(indexed.get("workspace") or "") == str(config["workspace"])
-        and (
-            not indexed.get("archive")
-            or str(indexed.get("archive") or "") == str(config["archive"])
-        )
+        and "archive" not in indexed  # force rebuild after archive → task.json migration
     )
     roots = indexed.get("entries") if index_fresh else list_workspace_roots(config)
     print(f"Feature Hub listening on http://{host}:{port}", flush=True)
     print(f"  workspace: {config['workspace']}", flush=True)
     print(f"  knowledge: {config['knowledge']}", flush=True)
-    print(f"  archive:   {config['archive']}", flush=True)
     print(f"  tools:     {config['tools']}", flush=True)
     print(f"  web-dir:   {WEB_DIR}", flush=True)
     print(f"  data-dir:  {data_dir}", flush=True)

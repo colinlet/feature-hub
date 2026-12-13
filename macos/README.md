@@ -159,7 +159,7 @@ FEATURE_HUB_PBS_TAG=… FEATURE_HUB_PY_VERSION=… ./macos/scripts/bundle-python
 ## 壳菜单（已实现）
 
 Application 菜单：`About Feature Hub`、`Settings…`（⌘,）、`Quit Feature Hub`（⌘Q）。  
-Settings 打开 Web 已有设置弹层（`window.FeatureHubSettings.open`）。  
+Settings 打开 Web 设置弹层（`window.FeatureHubSettings.open`），目前仅可改 `workspace`；其余路径见 `~/Library/Application Support/FeatureHub/hub.config.json`。  
 Window：`Enter Full Screen`（⌃⌘F）；绿灯亦可进系统全屏。
 
 ## 非目标（后续）

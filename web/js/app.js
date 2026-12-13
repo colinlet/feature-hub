@@ -6,10 +6,10 @@
   const homeHeading = document.getElementById("homeHeading");
   const topTaskMeta = document.getElementById("topTaskMeta");
   const topNavActions = document.getElementById("topNavActions");
-  const settingsBtn = document.getElementById("settingsBtn");
   const filterAllBtn = document.getElementById("filterAllBtn");
   const filterActiveBtn = document.getElementById("filterActiveBtn");
   const filterDoneBtn = document.getElementById("filterDoneBtn");
+  const filterDeletedBtn = document.getElementById("filterDeletedBtn");
   const refreshIndexBtn = document.getElementById("refreshIndexBtn");
   const entryFilter = document.getElementById("entryFilter");
   const browseHeader = document.getElementById("browseHeader");
@@ -38,8 +38,10 @@
   let currentContent = null;
   /** @type {string|null} */
   let pendingSearch = null;
-  /** @type {"all"|"active"|"done"} */
+  /** @type {"all"|"active"|"done"|"deleted"} */
   let homeFilter = "all";
+  /** @type {HTMLElement | null} */
+  let openStatusMenu = null;
   let pollTimer = null;
   let ignoreScrollSpyUntil = 0;
   let refreshing = false;
@@ -259,14 +261,16 @@
   }
 
   function syncHomeFilterButtons() {
-    for (const btn of [filterAllBtn, filterActiveBtn, filterDoneBtn]) {
+    for (const btn of [filterAllBtn, filterActiveBtn, filterDoneBtn, filterDeletedBtn]) {
       if (!btn) continue;
       btn.classList.toggle("is-active", btn.dataset.filter === homeFilter);
     }
   }
 
   function setHomeFilter(next) {
-    homeFilter = next === "active" || next === "done" ? next : "all";
+    homeFilter =
+      next === "active" || next === "done" || next === "deleted" ? next : "all";
+    closeStatusMenu();
     syncHomeFilterButtons();
     const hash = location.hash || "#/";
     const onHome = hash === "#/" || hash === "#" || hash === "";
@@ -279,8 +283,9 @@
 
   function updateTaskStatsMeta() {
     if (!topTaskMeta) return;
-    const total = homeEntries.length;
-    const done = homeEntries.filter((e) => isDoneEntry(e)).length;
+    const visible = homeEntries.filter((e) => !isDeletedEntry(e));
+    const total = visible.length;
+    const done = visible.filter((e) => isDoneEntry(e)).length;
     const active = total - done;
     topTaskMeta.textContent = t("home.meta", { total, active, done });
   }
@@ -303,17 +308,115 @@
   }
 
   function isDoneEntry(entry) {
-    return normalizeStatus(entry.status || statusForKind(entry.rootKind)) === "done";
+    return normalizeStatus(entry.status) === "done";
+  }
+
+  function isDeletedEntry(entry) {
+    return normalizeStatus(entry.status) === "deleted";
   }
 
   function normalizeStatus(status) {
-    const raw = String(status || "");
-    if (raw === "done" || raw === "已完成") return "done";
+    const raw = String(status || "").trim().toLowerCase();
+    if (raw === "deleted" || raw === "删除" || raw === "已删除") return "deleted";
+    if (raw === "done" || raw === "已完成" || raw === "completed") return "done";
     return "active";
   }
 
   function statusLabel(status) {
-    return normalizeStatus(status) === "done" ? t("status.done") : t("status.active");
+    const s = normalizeStatus(status);
+    if (s === "deleted") return t("status.deleted");
+    if (s === "done") return t("status.done");
+    return t("status.active");
+  }
+
+  function statusPillClass(status) {
+    const s = normalizeStatus(status);
+    if (s === "deleted") return "status-pill is-deleted";
+    if (s === "done") return "status-pill is-done";
+    return "status-pill";
+  }
+
+  async function setTaskStatus(root, status) {
+    const data = await api("/api/task/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root, status }),
+    });
+    return data.task;
+  }
+
+  function closeStatusMenu() {
+    if (!openStatusMenu) return;
+    openStatusMenu.hidden = true;
+    const wrap = openStatusMenu.closest?.(".status-menu-wrap");
+    wrap?.querySelector?.(".status-pill")?.setAttribute("aria-expanded", "false");
+    openStatusMenu = null;
+  }
+
+  function applyHomeEntryStatus(root, task) {
+    const entry = homeEntries.find((e) => e.name === root || e.id === root);
+    if (!entry) return;
+    entry.status = normalizeStatus(task?.status);
+    if (task?.template) entry.template = task.template;
+    const inList = currentEntries.find((e) => e.name === root || e.id === root);
+    if (inList) {
+      inList.status = entry.status;
+      if (entry.template) inList.template = entry.template;
+    }
+  }
+
+  async function changeHomeTaskStatus(entry, nextStatus) {
+    const root = entry.name || entry.id;
+    const next = normalizeStatus(nextStatus);
+    if (next === "deleted") {
+      const ok = window.confirm(
+        t("taskStatus.confirmDelete", { name: taskTitle(root) })
+      );
+      if (!ok) return;
+    }
+    try {
+      const task = await setTaskStatus(root, next);
+      applyHomeEntryStatus(root, task || { status: next });
+      closeStatusMenu();
+      updateTaskStatsMeta();
+      renderEntries();
+    } catch (err) {
+      alert(err.message || t("taskStatus.failed"));
+    }
+  }
+
+  function buildStatusMenu(entry) {
+    const current = normalizeStatus(entry.status);
+    const menu = document.createElement("div");
+    menu.className = "status-menu";
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    const items = [
+      { status: "active", label: t("taskStatus.setActive") },
+      { status: "done", label: t("taskStatus.setDone") },
+      { status: "deleted", label: t("taskStatus.setDeleted"), danger: true },
+    ];
+    for (const item of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `status-menu-item${item.danger ? " is-danger" : ""}${
+        item.status === current ? " is-current" : ""
+      }`;
+      btn.setAttribute("role", "menuitem");
+      btn.textContent =
+        item.status === current ? `✓ ${item.label}` : item.label;
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (item.status === current) {
+          closeStatusMenu();
+          return;
+        }
+        changeHomeTaskStatus(entry, item.status);
+      });
+      menu.appendChild(btn);
+    }
+    return menu;
   }
 
   function showView(name) {
@@ -381,6 +484,13 @@
     return entry.name || "";
   }
 
+  function templatePillHtml(templateId) {
+    if (!templateId) return "";
+    return `<span class="template-pill" title="${escapeHtml(
+      t("taskTemplate.badge", { id: templateId })
+    )}">${escapeHtml(String(templateId))}</span>`;
+  }
+
   function setBrowseHeader(state) {
     if (!browseHeader) return;
     if (!state) {
@@ -388,8 +498,7 @@
       browseHeader.innerHTML = "";
       return;
     }
-    const status = normalizeStatus(state.status || statusForKind(state.kind));
-    const done = status === "done";
+    const status = normalizeStatus(state.status);
     const atRoot = !state.path;
     const title = atRoot
       ? taskTitle(state.root)
@@ -400,13 +509,9 @@
           <button type="button" class="btn ghost compact" data-task-git>${escapeHtml(
             t("taskGit.button")
           )}</button>
-          ${
-            kind !== "archive"
-              ? `<button type="button" class="btn ghost compact" data-task-ws-edit>${escapeHtml(
-                  t("taskWs.edit")
-                )}</button>`
-              : ""
-          }
+          <button type="button" class="btn ghost compact" data-task-ws-edit>${escapeHtml(
+            t("taskWs.edit")
+          )}</button>
           <button type="button" class="btn ghost compact" data-task-ws-open>${escapeHtml(
             t("taskWs.openCursor")
           )}</button>
@@ -414,7 +519,8 @@
       : "";
     browseHeader.hidden = false;
     browseHeader.innerHTML = `
-      <span class="status-pill${done ? " is-done" : ""}">${escapeHtml(statusLabel(status))}</span>
+      <span class="${statusPillClass(status)}">${escapeHtml(statusLabel(status))}</span>
+      ${templatePillHtml(state.template)}
       <h1 class="browse-title">${escapeHtml(title)}</h1>
       ${actions}`;
 
@@ -463,19 +569,12 @@
     pendingSearch = null;
   }
 
-  function normalizeKind(kind) {
-    return kind === "archive" ? "archive" : "workspace";
+  function normalizeKind(_kind) {
+    return "workspace";
   }
 
-  function statusForKind(kind) {
-    return normalizeKind(kind) === "archive" ? "done" : "active";
-  }
-
-  function browseHref(root, path, kind = "workspace") {
-    const k = normalizeKind(kind);
-    const base = `#/browse/${encodeURIComponent(k)}/${encodeURIComponent(
-      decodePathSegment(root)
-    )}`;
+  function browseHref(root, path, _kind = "workspace") {
+    const base = `#/browse/workspace/${encodeURIComponent(decodePathSegment(root))}`;
     if (!path) return base;
     return `${base}/${encodePath(path)}`;
   }
@@ -514,7 +613,7 @@
       if ((segs[1] === "workspace" || segs[1] === "archive") && segs[2]) {
         return {
           name: "browse",
-          kind: segs[1],
+          kind: "workspace",
           root: segs[2],
           path: segs.slice(3).join("/"),
         };
@@ -531,7 +630,7 @@
       if ((segs[1] === "workspace" || segs[1] === "archive") && segs[2] && segs.length >= 4) {
         return {
           name: "read",
-          kind: segs[1],
+          kind: "workspace",
           root: segs[2],
           path: segs.slice(3).join("/"),
         };
@@ -584,26 +683,60 @@
   }
 
   function makeHomeCard(entry) {
-    const card = document.createElement("button");
-    card.type = "button";
+    const card = document.createElement("div");
     card.className = "folder-card";
     const prefix = entry.prefix || entry.name.split("-", 1)[0];
     const title =
       entry.title ||
       (entry.name.includes("-") ? entry.name.slice(entry.name.indexOf("-") + 1) : entry.name);
     const kind = normalizeKind(entry.rootKind);
-    const status = normalizeStatus(entry.status || statusForKind(kind));
-    const done = status === "done";
-    card.innerHTML = `
+    const status = normalizeStatus(entry.status);
+
+    // Status controls must be siblings of the open button — nested <button> is invalid HTML
+    // and breaks click handling (e.g. soft-delete menu items).
+    const statusWrap = document.createElement("div");
+    statusWrap.className = "status-menu-wrap";
+    const statusBtn = document.createElement("button");
+    statusBtn.type = "button";
+    statusBtn.className = statusPillClass(status);
+    statusBtn.setAttribute("aria-haspopup", "menu");
+    statusBtn.setAttribute("aria-expanded", "false");
+    statusBtn.setAttribute("aria-label", t("taskStatus.menuAria"));
+    statusBtn.textContent = statusLabel(status);
+    const menu = buildStatusMenu(entry);
+    statusBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const opening = menu.hidden;
+      closeStatusMenu();
+      if (opening) {
+        menu.hidden = false;
+        statusBtn.setAttribute("aria-expanded", "true");
+        openStatusMenu = menu;
+      }
+    });
+    statusWrap.appendChild(statusBtn);
+    statusWrap.appendChild(menu);
+
+    const openBody = document.createElement("button");
+    openBody.type = "button";
+    openBody.className = "folder-card-main";
+    openBody.innerHTML = `
       <div class="card-top">
         <span class="prefix">${escapeHtml(prefix)}</span>
-        <span class="status-pill${done ? " is-done" : ""}">${escapeHtml(statusLabel(status))}</span>
+        <div class="card-top-right">
+          ${templatePillHtml(entry.template)}
+        </div>
       </div>
       <div class="title">${escapeHtml(title)}</div>
       <div class="meta">${escapeHtml(formatTaskMeta(entry))}</div>`;
-    card.addEventListener("click", () => {
+    openBody.addEventListener("click", () => {
+      closeStatusMenu();
       location.hash = browseHref(entry.name, "", kind);
     });
+
+    card.appendChild(statusWrap);
+    card.appendChild(openBody);
     return card;
   }
 
@@ -616,15 +749,21 @@
     });
 
     if (isHome) {
+      closeStatusMenu();
       fileList.className = "card-grid";
       setBrowseHeader(null);
       updateTaskStatsMeta();
-      if (homeFilter === "active") list = list.filter((e) => !isDoneEntry(e));
-      else if (homeFilter === "done") list = list.filter((e) => isDoneEntry(e));
-      else {
-        const active = list.filter((e) => !isDoneEntry(e)).reverse();
-        const done = list.filter((e) => isDoneEntry(e)).reverse();
-        list = [...active, ...done];
+      if (homeFilter === "deleted") {
+        list = list.filter((e) => isDeletedEntry(e));
+      } else {
+        list = list.filter((e) => !isDeletedEntry(e));
+        if (homeFilter === "active") list = list.filter((e) => !isDoneEntry(e));
+        else if (homeFilter === "done") list = list.filter((e) => isDoneEntry(e));
+        else {
+          const active = list.filter((e) => !isDoneEntry(e)).reverse();
+          const done = list.filter((e) => isDoneEntry(e)).reverse();
+          list = [...active, ...done];
+        }
       }
       if (homeFilter !== "all") list = [...list].reverse();
     } else {
@@ -746,7 +885,8 @@
       root,
       path: path || "",
       kind: rootKind,
-      status: statusForKind(rootKind),
+      status: "active",
+      template: "",
     };
     currentFile = null;
     currentMtimeNs = null;
@@ -760,6 +900,7 @@
     const data = await api(`/api/ls?${qs.toString()}`);
     if (data.rootKind) browseState.kind = normalizeKind(data.rootKind);
     if (data.status) browseState.status = data.status;
+    if (data.template) browseState.template = data.template;
     currentEntries = data.entries || [];
     setCrumbs(crumbsForBrowse(root, path || "", browseState.kind));
     renderEntries();
@@ -1284,7 +1425,7 @@
       root,
       path: path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "",
       kind: rootKind,
-      status: statusForKind(rootKind),
+      status: "active",
     };
     currentFile = { root, path, kind: rootKind };
     showView("read");
@@ -1299,7 +1440,7 @@
     if (data.rootKind) {
       currentFile.kind = normalizeKind(data.rootKind);
       browseState.kind = currentFile.kind;
-      browseState.status = data.status || statusForKind(currentFile.kind);
+      browseState.status = normalizeStatus(data.status);
       setCrumbs(crumbsForRead(root, path, currentFile.kind));
     }
     await renderDocument(data, { preserveViewport: false });
@@ -1425,11 +1566,20 @@
     if (!viewRead.hidden) measureChromeHeight();
   });
 
-  for (const btn of [filterAllBtn, filterActiveBtn, filterDoneBtn]) {
+  for (const btn of [filterAllBtn, filterActiveBtn, filterDoneBtn, filterDeletedBtn]) {
     btn?.addEventListener("click", () => {
       setHomeFilter(btn.dataset.filter || "all");
     });
   }
+  document.addEventListener("click", (ev) => {
+    if (!openStatusMenu) return;
+    if (openStatusMenu.contains(ev.target)) return;
+    if (ev.target.closest?.(".status-menu-wrap")) return;
+    closeStatusMenu();
+  });
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeStatusMenu();
+  });
 
   let refreshingIndex = false;
   refreshIndexBtn?.addEventListener("click", async () => {

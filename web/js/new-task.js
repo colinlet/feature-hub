@@ -2,25 +2,23 @@
   const overlay = document.getElementById("newTaskOverlay");
   const form = document.getElementById("newTaskForm");
   const nameInput = document.getElementById("newTaskName");
-  const repoInput = document.getElementById("newTaskRepo");
-  const reposEl = document.getElementById("newTaskRepos");
+  const templatesEl = document.getElementById("newTaskTemplates");
+  const templateStatusEl = document.getElementById("newTaskTemplateStatus");
   const previewEl = document.getElementById("newTaskPreview");
-  const repoStatusEl = document.getElementById("newTaskRepoStatus");
   const errorEl = document.getElementById("newTaskError");
   const openBtn = document.getElementById("newTaskBtn");
   const closeBtn = document.getElementById("newTaskCloseBtn");
   const cancelBtn = document.getElementById("newTaskCancelBtn");
   const saveBtn = document.getElementById("newTaskSaveBtn");
-  const browseBtn = document.getElementById("newTaskBrowseBtn");
 
-  if (!overlay || !form || !nameInput || !openBtn) return;
+  if (!overlay || !form || !nameInput || !openBtn || !templatesEl) return;
 
   let nextPrefix = "";
   let saving = false;
-  /** @type {string[]} */
-  let repos = [];
-  /** @type {string[]} */
-  let repoRootPool = [];
+  /** @type {any[]} */
+  let templates = [];
+  /** @type {string} */
+  let selectedTemplateId = "";
 
   function t(key, vars) {
     return window.FeatureHubI18n?.t?.(key, vars) ?? key;
@@ -56,6 +54,10 @@
     errorEl.textContent = message;
   }
 
+  function selectedTemplate() {
+    return templates.find((item) => item.id === selectedTemplateId) || null;
+  }
+
   function updatePreview() {
     const title = nameInput.value.trim();
     if (!nextPrefix) {
@@ -68,51 +70,73 @@
       : t("newTask.previewEmpty", { prefix: nextPrefix });
   }
 
-  function renderRepos() {
-    if (!reposEl) return;
-    reposEl.innerHTML = "";
-    if (!repos.length) {
-      reposEl.innerHTML = `<div class="repo-empty">${escapeHtml(t("newTask.noneRepos"))}</div>`;
-      syncRepoStatus();
+  function formatPresetSummary(tmpl) {
+    if (!tmpl?.presets) return "";
+    const knowledge = tmpl.presets.knowledge || {};
+    const includes = Array.isArray(knowledge.includes) ? knowledge.includes : [];
+    const toolbox = Array.isArray(tmpl.presets.toolbox) ? tmpl.presets.toolbox : [];
+    const repos = Array.isArray(tmpl.presets.repository) ? tmpl.presets.repository : [];
+    const parts = [];
+    if (includes.length) {
+      parts.push(t("newTask.presetKnowledge", { count: includes.length }));
+    }
+    if (toolbox.length) {
+      parts.push(t("newTask.presetToolbox", { count: toolbox.length }));
+    }
+    if (repos.length) {
+      parts.push(t("newTask.presetRepos", { count: repos.length }));
+    }
+    return parts.join(" · ");
+  }
+
+  function syncTemplateStatus() {
+    if (!templateStatusEl) return;
+    const tmpl = selectedTemplate();
+    if (!tmpl) {
+      templateStatusEl.className = "field-status";
+      templateStatusEl.textContent = templates.length
+        ? t("newTask.needTemplate")
+        : t("newTask.noTemplates");
       return;
     }
-    for (const path of repos) {
-      const chip = document.createElement("div");
-      chip.className = "repo-chip";
-      chip.innerHTML = `
-        <span class="repo-chip-path" title="${escapeHtml(path)}">${escapeHtml(path)}</span>
-        <button type="button" class="repo-chip-remove" aria-label="${escapeHtml(
-          t("newTask.removeRepo")
-        )}">×</button>`;
-      chip.querySelector(".repo-chip-remove")?.addEventListener("click", () => {
-        repos = repos.filter((p) => p !== path);
-        renderRepos();
+    const summary = formatPresetSummary(tmpl);
+    templateStatusEl.className = "field-status ok";
+    templateStatusEl.textContent = summary || t("newTask.templateSelected", { label: tmpl.label });
+  }
+
+  function renderTemplates() {
+    templatesEl.innerHTML = "";
+    if (!templates.length) {
+      templatesEl.innerHTML = `<div class="repo-empty">${escapeHtml(t("newTask.noTemplates"))}</div>`;
+      syncTemplateStatus();
+      return;
+    }
+    for (const tmpl of templates) {
+      const id = `newTaskTemplate-${tmpl.id}`;
+      const card = document.createElement("label");
+      card.className = "template-card";
+      if (tmpl.id === selectedTemplateId) card.classList.add("is-selected");
+      card.setAttribute("for", id);
+      card.innerHTML = `
+        <input
+          type="radio"
+          name="template"
+          id="${escapeHtml(id)}"
+          value="${escapeHtml(tmpl.id)}"
+          ${tmpl.id === selectedTemplateId ? "checked" : ""}
+        />
+        <span class="template-card-body">
+          <span class="template-card-title">${escapeHtml(tmpl.label || tmpl.id)}</span>
+          <span class="template-card-desc">${escapeHtml(tmpl.description || "")}</span>
+        </span>`;
+      const input = card.querySelector("input");
+      input?.addEventListener("change", () => {
+        selectedTemplateId = tmpl.id;
+        renderTemplates();
       });
-      reposEl.appendChild(chip);
+      templatesEl.appendChild(card);
     }
-    syncRepoStatus();
-  }
-
-  function syncRepoStatus() {
-    if (!repoStatusEl) return;
-    if (!repos.length) {
-      repoStatusEl.className = "field-status";
-      repoStatusEl.textContent = "";
-      return;
-    }
-    repoStatusEl.className = "field-status ok";
-    repoStatusEl.textContent = t("newTask.repoCount", { count: repos.length });
-  }
-
-  function addRepos(paths) {
-    const next = [...repos];
-    for (const raw of paths || []) {
-      const path = String(raw || "").trim();
-      if (!path || next.includes(path)) continue;
-      next.push(path);
-    }
-    repos = next;
-    renderRepos();
+    syncTemplateStatus();
   }
 
   async function refreshNextId() {
@@ -121,41 +145,22 @@
     updatePreview();
   }
 
-  async function addRepoFromInput() {
-    const raw = repoInput.value.trim();
-    if (!raw) return false;
-    const status = await api("/api/config/validate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: raw, requireExists: true }),
-    });
-    if (!status.ok) {
-      repoStatusEl.className = "field-status err";
-      repoStatusEl.textContent = status.error || t("settings.pathInvalid");
-      return false;
+  async function loadTemplates() {
+    const data = await api("/api/templates");
+    templates = Array.isArray(data.templates) ? data.templates : [];
+    if (!templates.some((item) => item.id === selectedTemplateId)) {
+      selectedTemplateId = templates[0]?.id || "";
     }
-    addRepos([status.resolved || raw]);
-    repoInput.value = "";
-    return true;
+    renderTemplates();
   }
 
   async function open() {
     setError("");
     nameInput.value = "";
-    repoInput.value = "";
-    repos = [];
-    repoRootPool = [];
-    renderRepos();
     updatePreview();
     overlay.hidden = false;
     try {
-      const [_, cfg] = await Promise.all([
-        refreshNextId(),
-        api("/api/config").catch(() => null),
-      ]);
-      if (cfg && Array.isArray(cfg.repoRoots)) {
-        repoRootPool = cfg.repoRoots.filter(Boolean);
-      }
+      await Promise.all([refreshNextId(), loadTemplates()]);
       nameInput.focus();
     } catch (err) {
       setError(err.message || t("newTask.nextIdFailed"));
@@ -175,6 +180,10 @@
     ev.preventDefault();
     if (saving) return;
     const title = nameInput.value.trim();
+    if (!selectedTemplateId) {
+      setError(t("newTask.needTemplate"));
+      return;
+    }
     if (!title) {
       setError(t("newTask.needTitle"));
       nameInput.focus();
@@ -184,18 +193,10 @@
     saveBtn.disabled = true;
     setError("");
     try {
-      if (repoInput.value.trim()) {
-        const ok = await addRepoFromInput();
-        if (!ok) {
-          setError(t("newTask.fixRepo"));
-          return;
-        }
-      }
-      const body = { title, repos };
       const data = await api("/api/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ title, template: selectedTemplateId }),
       });
       window.dispatchEvent(
         new CustomEvent("featurehub:task-created", {
@@ -219,26 +220,6 @@
   cancelBtn?.addEventListener("click", close);
   form.addEventListener("submit", save);
   nameInput.addEventListener("input", updatePreview);
-  repoInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      addRepoFromInput().catch((err) => setError(err.message || t("newTask.createFailed")));
-    }
-  });
-  browseBtn?.addEventListener("click", () => {
-    if (!window.FeatureHubFsPicker) {
-      setError(t("newTask.pickerMissing"));
-      return;
-    }
-    window.FeatureHubFsPicker.open({
-      multi: true,
-      selected: repos,
-      path: repos[0] || repoRootPool[0] || "",
-      onPick: (paths) => {
-        addRepos(Array.isArray(paths) ? paths : [paths]);
-      },
-    });
-  });
   overlay.addEventListener("click", (ev) => {
     if (ev.target === overlay) close();
   });
@@ -250,7 +231,7 @@
   });
   window.addEventListener("featurehub:locale-changed", () => {
     updatePreview();
-    renderRepos();
+    renderTemplates();
   });
 
   window.FeatureHubNewTask = { open, close, isOpen };

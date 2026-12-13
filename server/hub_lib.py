@@ -112,21 +112,22 @@ PREVIEW_EXTENSIONS = ASSET_EXTENSIONS | {
     ".pdf",
 }
 
-DIR_KEYS = ("workspace", "knowledge", "archive", "tools")
+DIR_KEYS = ("workspace", "knowledge", "tools")
 
 DEFAULT_DIRS: dict[str, str] = {
     "workspace": "~/workspace",
     "knowledge": "~/knowledge",
-    "archive": "~/workspace/archive",
     "tools": "~/toolbox",
 }
 
 DIR_LABELS: dict[str, str] = {
     "workspace": "Workspace",
     "knowledge": "领域知识",
-    "archive": "归档",
     "tools": "工具",
 }
+
+TASK_META_NAME = "task.json"
+TASK_STATUSES = frozenset({"active", "done", "deleted"})
 
 # Directory names skipped while building the tasks index (pruned during walk).
 DEFAULT_INDEX_IGNORE_DIRS = frozenset(
@@ -277,7 +278,6 @@ def public_config(config: dict[str, Any]) -> dict[str, Any]:
         "port": config["port"],
         "workspace": dirs["workspace"]["raw"],
         "knowledge": dirs["knowledge"]["raw"],
-        "archive": dirs["archive"]["raw"],
         "tools": dirs["tools"]["raw"],
         "repoRoots": [item["raw"] for item in repo_roots],
         "dirs": dirs,
@@ -307,54 +307,24 @@ def update_dir_paths(
     config_path: Path,
     updates: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Validate and persist directory paths. Returns (config, error_payload)."""
+    """Validate and persist workspace path only. Returns (config, error_payload).
+
+    Other directory fields (knowledge / tools / repoRoots) remain
+    file-edited via hub.config.json; the Settings UI no longer writes them.
+    """
     if not isinstance(updates, dict):
         return None, {"error": "body must be an object", "fields": {}}
 
-    fields: dict[str, Any] = {}
-    next_raw: dict[str, str] = {}
-    for key in DIR_KEYS:
-        if key not in updates:
-            continue
-        status = validate_dir_path(
-            updates.get(key),
-            require_exists=(key == "workspace"),
-        )
-        fields[key] = status
-        if status["ok"]:
-            next_raw[key] = status["raw"]
+    if "workspace" not in updates:
+        return None, {"error": "未提供 workspace", "fields": {}}
 
-    next_repo_roots: list[str] | None = None
-    if "repoRoots" in updates or "repos" in updates:
-        repo_raw = updates.get("repoRoots", updates.get("repos"))
-        repo_statuses, accepted, repo_ok = validate_repo_roots(repo_raw)
-        fields["repoRoots"] = repo_statuses
-        if not repo_ok:
-            return None, {"error": "仓库集校验失败", "fields": fields}
-        next_repo_roots = accepted
-
-    if any(not fields[k]["ok"] for k in fields if k in DIR_KEYS):
-        return None, {"error": "目录校验失败", "fields": fields}
-
-    if not next_raw and next_repo_roots is None:
-        return None, {"error": "未提供可更新的目录字段", "fields": {}}
-
-    # Saving a partial update still requires a valid workspace on disk.
-    data = read_config_file(config_path)
-    merged = {
-        key: normalize_dir_raw(data.get(key, DEFAULT_DIRS[key])) or DEFAULT_DIRS[key]
-        for key in DIR_KEYS
-    }
-    merged.update(next_raw)
-    workspace_status = validate_dir_path(merged["workspace"], require_exists=True)
-    if not workspace_status["ok"]:
-        fields["workspace"] = workspace_status
+    status = validate_dir_path(updates.get("workspace"), require_exists=True)
+    fields = {"workspace": status}
+    if not status["ok"]:
         return None, {"error": "Workspace 目录无效", "fields": fields}
 
-    for key, raw in next_raw.items():
-        data[key] = raw
-    if next_repo_roots is not None:
-        data["repoRoots"] = next_repo_roots
+    data = read_config_file(config_path)
+    data["workspace"] = status["raw"]
     write_config_file(config_path, data)
     return load_config(config_path), None
 
@@ -473,7 +443,6 @@ def load_config(path: Path) -> dict[str, Any]:
         "repo_roots_raw": repo_roots_raw,
         "workspace": dirs_resolved["workspace"],
         "knowledge": dirs_resolved["knowledge"],
-        "archive": dirs_resolved["archive"],
         "tools": dirs_resolved["tools"],
         "repo_roots": repo_roots_resolved,
         "editor_bin": editor_bin or None,
@@ -486,26 +455,93 @@ def load_config(path: Path) -> dict[str, Any]:
     }
 
 
-ROOT_KINDS = ("workspace", "archive")
-
-ROOT_KIND_STATUS: dict[str, str] = {
-    "workspace": "active",
-    "archive": "done",
-}
+ROOT_KINDS = ("workspace",)
 
 
 def normalize_root_kind(raw: Any) -> str | None:
+    """Normalize kind. Legacy 'archive' maps to workspace (status lives in task.json)."""
     kind = str(raw or "").strip().lower()
-    if kind in ROOT_KINDS:
-        return kind
+    if kind in ROOT_KINDS or kind == "archive":
+        return "workspace"
+    if not kind:
+        return None
     return None
 
 
 def base_for_kind(config: dict[str, Any], kind: str) -> Path | None:
-    if kind not in ROOT_KINDS:
+    kind = normalize_root_kind(kind) or ""
+    if kind != "workspace":
         return None
-    base = config.get(kind)
+    base = config.get("workspace")
     return base if isinstance(base, Path) else None
+
+
+def normalize_task_status(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if text in {"deleted", "删除", "已删除"}:
+        return "deleted"
+    if text in {"done", "completed", "已完成"}:
+        return "done"
+    return "active"
+
+
+def normalize_template_id(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    if not text or text in {".", ".."}:
+        return None
+    if any(ch in text for ch in ("/", "\\", "\0")):
+        return None
+    if len(text) > 80:
+        return None
+    return text
+
+
+def task_meta_path(root_path: Path) -> Path:
+    return root_path / TASK_META_NAME
+
+
+def read_task_meta(root_path: Path) -> dict[str, Any]:
+    """Load task.json; missing/invalid → status active (template omitted)."""
+    path = task_meta_path(root_path)
+    if not path.is_file():
+        return {"status": "active"}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "active"}
+    if not isinstance(data, dict):
+        return {"status": "active"}
+    out: dict[str, Any] = {"status": normalize_task_status(data.get("status"))}
+    template = normalize_template_id(data.get("template"))
+    if template:
+        out["template"] = template
+    return out
+
+
+def write_task_meta(
+    root_path: Path,
+    meta: dict[str, Any],
+    *,
+    merge: bool = True,
+) -> dict[str, Any]:
+    """Persist task.json. With merge=True, preserves existing template unless overridden."""
+    current = read_task_meta(root_path) if merge else {}
+    status = normalize_task_status(
+        meta["status"] if "status" in meta else current.get("status")
+    )
+    payload: dict[str, Any] = {"status": status}
+    if "template" in meta:
+        template = normalize_template_id(meta.get("template"))
+    else:
+        template = normalize_template_id(current.get("template"))
+    if template:
+        payload["template"] = template
+    path = task_meta_path(root_path)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+    return payload
 
 
 def find_root(
@@ -513,30 +549,39 @@ def find_root(
     root_id: str,
     root_kind: Any = None,
 ) -> tuple[Path | None, str | None]:
-    """Resolve a task folder. Returns (path, kind)."""
+    """Resolve a task folder under workspace. Returns (path, kind)."""
     if not root_id or "/" in root_id or "\\" in root_id or root_id in (".", ".."):
         return None, None
     if not config["root_re"].match(root_id):
         return None, None
 
-    kind = normalize_root_kind(root_kind)
-    kinds = (kind,) if kind else ROOT_KINDS
-    for candidate_kind in kinds:
-        base = base_for_kind(config, candidate_kind)
-        if base is None or not base.is_dir():
-            continue
-        # root_id is a single path segment; allow first-level outbound symlinks.
-        entry = base / root_id
-        if entry.is_dir():
-            return entry.resolve(), candidate_kind
+    _ = normalize_root_kind(root_kind)  # accept legacy archive kind in URLs
+    base = config.get("workspace")
+    if not isinstance(base, Path) or not base.is_dir():
+        return None, None
+    # root_id is a single path segment; allow first-level outbound symlinks.
+    entry = base / root_id
+    if entry.is_dir():
+        return entry.resolve(), "workspace"
     return None, None
 
 
 def safe_join(root_path: Path, relative: str) -> Path | None:
+    """Join a task-relative path without resolving symlinks for containment.
+
+    Intentional outbound links (e.g. knowledge includes) stay reachable; ``..``
+    and absolute segments are still rejected. Callers may follow symlinks via
+    ``is_dir()`` / ``is_file()`` / open.
+    """
     relative = urllib.parse.unquote(relative or "").lstrip("/")
     if not relative:
         return root_path
-    candidate = (root_path / relative).resolve()
+    parts = Path(relative).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    if any(Path(p).is_absolute() for p in parts):
+        return None
+    candidate = root_path.joinpath(*parts)
     try:
         candidate.relative_to(root_path)
     except ValueError:
@@ -612,14 +657,13 @@ def entry_payload(child: Path, root_path: Path, config: dict[str, Any]) -> dict[
     return payload
 
 
-def list_kind_roots(config: dict[str, Any], kind: str) -> list[dict[str, Any]]:
-    kind = normalize_root_kind(kind) or ""
+def list_kind_roots(config: dict[str, Any], kind: str = "workspace") -> list[dict[str, Any]]:
+    kind = normalize_root_kind(kind) or "workspace"
     base = base_for_kind(config, kind)
     root_re: re.Pattern[str] = config["root_re"]
     if base is None or not base.is_dir():
         return []
 
-    status = ROOT_KIND_STATUS.get(kind, "active")
     entries: list[dict[str, Any]] = []
     try:
         children = sorted(base.iterdir(), key=lambda p: p.name.lower())
@@ -635,25 +679,27 @@ def list_kind_roots(config: dict[str, Any], kind: str) -> list[dict[str, Any]]:
         if not isinstance(ignore_dirs, frozenset):
             ignore_dirs = DEFAULT_INDEX_IGNORE_DIRS
         md_count, file_count = _tree_file_stats(child, ignore_dirs)
-        entries.append(
-            {
-                "type": "dir",
-                "name": child.name,
-                "path": child.name,
-                "prefix": child.name.split("-", 1)[0],
-                "title": child.name.split("-", 1)[1] if "-" in child.name else child.name,
-                "status": status,
-                "rootKind": kind,
-                "mdCount": md_count,
-                "fileCount": file_count,
-            }
-        )
+        meta = read_task_meta(child)
+        entry: dict[str, Any] = {
+            "type": "dir",
+            "name": child.name,
+            "path": child.name,
+            "prefix": child.name.split("-", 1)[0],
+            "title": child.name.split("-", 1)[1] if "-" in child.name else child.name,
+            "status": meta["status"],
+            "rootKind": "workspace",
+            "mdCount": md_count,
+            "fileCount": file_count,
+        }
+        if meta.get("template"):
+            entry["template"] = meta["template"]
+        entries.append(entry)
     return entries
 
 
 def list_workspace_roots(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """All task roots: workspace (active) then archive (done)."""
-    return list_kind_roots(config, "workspace") + list_kind_roots(config, "archive")
+    """All task roots under workspace (status from task.json)."""
+    return list_kind_roots(config, "workspace")
 
 
 def list_dir(directory: Path, root_path: Path, config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -676,8 +722,9 @@ def list_dir(directory: Path, root_path: Path, config: dict[str, Any]) -> list[d
 
 
 def entries_to_tasks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {
+    tasks: list[dict[str, Any]] = []
+    for e in entries:
+        task: dict[str, Any] = {
             "id": e["name"],
             "name": e["name"],
             "prefix": e["prefix"],
@@ -687,8 +734,10 @@ def entries_to_tasks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "mdCount": e.get("mdCount", 0),
             "fileCount": e.get("fileCount", 0),
         }
-        for e in entries
-    ]
+        if e.get("template"):
+            task["template"] = e["template"]
+        tasks.append(task)
+    return tasks
 
 
 TASK_WORKSPACE_NAME = "main.code-workspace"
@@ -746,17 +795,27 @@ def build_task_code_workspace(
     title: str,
     dest: Path,
     repo_paths: list[str] | None = None,
+    *,
+    extra_folders: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build a VS Code / Cursor multi-root workspace for a new task."""
+    """Build a VS Code / Cursor multi-root workspace for a new task.
+
+    Folder order: task root → extra_folders (toolbox etc.) → repo_paths.
+    """
     folders: list[dict[str, str]] = [
         {"name": title, "path": "."},
     ]
-    for raw in repo_paths or []:
-        repo = Path(raw).expanduser().resolve()
-        path = _workspace_folder_path(dest, repo)
+    seen: set[str] = {str(Path(os.path.realpath(dest)))}
+    for raw in list(extra_folders or []) + list(repo_paths or []):
+        folder = Path(raw).expanduser().resolve()
+        key = str(Path(os.path.realpath(folder)))
+        if key in seen:
+            continue
+        seen.add(key)
+        path = _workspace_folder_path(dest, folder)
         folders.append(
             {
-                "name": repo.name or path,
+                "name": folder.name or path,
                 "path": path,
             }
         )
@@ -888,23 +947,39 @@ def public_task_workspace(
     if root_path is None or kind is None:
         raise ValueError("unknown folder")
     doc = ensure_task_workspace_doc(root_path, root_id)
-    return {
+    meta = read_task_meta(root_path)
+    out: dict[str, Any] = {
         "root": root_id,
         "rootKind": kind,
-        "status": ROOT_KIND_STATUS.get(kind, "active"),
+        "status": meta["status"],
         "title": task_title_from_id(root_id),
         "workspaceFile": doc["path"],
         "exists": doc["exists"],
         "folders": doc["folders"],
         "settings": doc["settings"],
-        "editable": kind != "archive",
+        "editable": True,
     }
+    if meta.get("template"):
+        out["template"] = meta["template"]
+    return out
 
 
 _GIT_TIMEOUT_SEC = 3.0
+_GIT_DIFF_TIMEOUT_SEC = 8.0
+_GIT_NETWORK_TIMEOUT_SEC = 60.0
+_GIT_DIFF_MAX_CHARS = 400_000
+_GIT_LOG_LIMIT = 50
+_GIT_BINARY_DIFF_RE = re.compile(r"^Binary files .+ differ\s*$", re.M)
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
-def _run_git(cwd: Path, *args: str, timeout: float = _GIT_TIMEOUT_SEC) -> tuple[int, str, str]:
+def _run_git(
+    cwd: Path,
+    *args: str,
+    timeout: float = _GIT_TIMEOUT_SEC,
+    strip_stdout: bool = True,
+    input_text: str | None = None,
+) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(  # noqa: S603
             ["git", "-C", str(cwd), *args],
@@ -912,8 +987,13 @@ def _run_git(cwd: Path, *args: str, timeout: float = _GIT_TIMEOUT_SEC) -> tuple[
             text=True,
             timeout=timeout,
             check=False,
+            input=input_text,
         )
-        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+        stdout = proc.stdout or ""
+        stderr = (proc.stderr or "").strip()
+        if strip_stdout:
+            stdout = stdout.strip()
+        return proc.returncode, stdout, stderr
     except subprocess.TimeoutExpired:
         return 1, "", "git timeout"
     except OSError as exc:
@@ -974,7 +1054,209 @@ def _git_status_for_folder(folder: dict[str, Any]) -> dict[str, Any]:
     if code_l == 0 and branch_out:
         branches = [ln.strip() for ln in branch_out.splitlines() if ln.strip()]
     base["branches"] = branches
+    _attach_upstream_info(root, base)
     return base
+
+
+def _validate_git_branch_name(branch: str) -> str:
+    name = str(branch or "").strip()
+    if not name or name.startswith("-") or not _BRANCH_NAME_RE.match(name):
+        raise ValueError("无效的分支名")
+    if ".." in name or name.endswith(".lock") or name.endswith("/"):
+        raise ValueError("无效的分支名")
+    return name
+
+
+def _validate_git_ref(ref: str) -> str:
+    text = str(ref or "").strip()
+    if not text or text.startswith("-") or ".." in text or "\n" in text or "\0" in text:
+        raise ValueError("无效的提交引用")
+    if _GIT_SHA_RE.match(text):
+        return text
+    if _BRANCH_NAME_RE.match(text):
+        return text
+    raise ValueError("无效的提交引用")
+
+
+def _git_is_dirty(repo: Path) -> bool:
+    code, porcelain, err = _run_git(repo, "status", "--porcelain")
+    if code != 0:
+        raise ValueError(err or "git status failed")
+    return any(ln.strip() for ln in (porcelain or "").splitlines())
+
+
+def _git_require_clean(repo: Path) -> None:
+    if _git_is_dirty(repo):
+        raise ValueError("有未提交改动，无法执行该操作")
+
+
+def _git_remote_branch_map(repo: Path) -> dict[str, str]:
+    """Map local-style branch name -> remote ref (prefer origin/)."""
+    mapping: dict[str, str] = {}
+    for remote in _git_remotes_tree(repo):
+        for branch in remote.get("branches") or []:
+            name = str(branch.get("name") or "")
+            ref = str(branch.get("ref") or "")
+            if not name or not ref:
+                continue
+            if name in mapping and not ref.startswith("origin/"):
+                continue
+            mapping[name] = ref
+    return mapping
+
+
+def _git_remotes_tree(repo: Path) -> list[dict[str, Any]]:
+    """Remote names with their remote-tracking branches."""
+    code_r, remotes_out, _ = _run_git(repo, "remote")
+    remote_names = [
+        ln.strip() for ln in (remotes_out or "").splitlines() if ln.strip()
+    ]
+    if code_r != 0:
+        remote_names = []
+    code, out, _ = _run_git(
+        repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/"
+    )
+    by_remote: dict[str, list[dict[str, str]]] = {name: [] for name in remote_names}
+    if code == 0 and out:
+        for ln in out.splitlines():
+            short = ln.strip()
+            if not short or short.endswith("/HEAD"):
+                continue
+            parts = short.split("/", 1)
+            if len(parts) != 2:
+                continue
+            remote, branch = parts[0], parts[1]
+            if remote not in by_remote:
+                by_remote[remote] = []
+            by_remote[remote].append({"name": branch, "ref": short})
+    result: list[dict[str, Any]] = []
+    ordered = list(remote_names)
+    for name in by_remote:
+        if name not in ordered:
+            ordered.append(name)
+    for name in ordered:
+        branches = by_remote.get(name) or []
+        branches.sort(key=lambda b: str(b.get("name") or ""))
+        url = ""
+        code_u, url_out, _ = _run_git(repo, "remote", "get-url", name)
+        if code_u == 0 and url_out:
+            url = url_out.strip()
+        result.append({"name": name, "url": url or None, "branches": branches})
+    return result
+
+
+def _git_ahead_behind(repo: Path, left: str, right: str) -> tuple[int | None, int | None]:
+    code, out, _ = _run_git(
+        repo, "rev-list", "--left-right", "--count", f"{left}...{right}"
+    )
+    if code != 0 or not out:
+        return None, None
+    parts = out.split()
+    if len(parts) != 2:
+        return None, None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None, None
+
+
+def _attach_upstream_info(repo: Path, base: dict[str, Any]) -> None:
+    if base.get("detached"):
+        base["upstream"] = None
+        base["ahead"] = None
+        base["behind"] = None
+        return
+    code, upstream, _ = _run_git(repo, "rev-parse", "--abbrev-ref", "@{upstream}")
+    if code != 0 or not upstream:
+        base["upstream"] = None
+        base["ahead"] = None
+        base["behind"] = None
+        return
+    base["upstream"] = upstream
+    behind, ahead = _git_ahead_behind(repo, upstream, "HEAD")
+    base["behind"] = behind
+    base["ahead"] = ahead
+
+
+def _git_local_branch_rows(repo: Path) -> list[dict[str, Any]]:
+    code, out, err = _run_git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname:short)%00%(upstream:short)%00%(HEAD)",
+        "refs/heads/",
+    )
+    if code != 0:
+        raise ValueError(err or "无法列出本地分支")
+    remote_map = _git_remote_branch_map(repo)
+    rows: list[dict[str, Any]] = []
+    for ln in (out or "").splitlines():
+        parts = ln.split("\0")
+        if not parts or not parts[0].strip():
+            continue
+        name = parts[0].strip()
+        upstream = parts[1].strip() if len(parts) > 1 else ""
+        head_mark = parts[2].strip() if len(parts) > 2 else ""
+        ahead = behind = None
+        if upstream:
+            behind, ahead = _git_ahead_behind(repo, upstream, name)
+        remote_ref = remote_map.get(name)
+        rows.append(
+            {
+                "name": name,
+                "current": head_mark == "*",
+                "upstream": upstream or None,
+                "ahead": ahead,
+                "behind": behind,
+                "hasRemoteSame": bool(remote_ref),
+                "remoteRef": remote_ref,
+            }
+        )
+    rows.sort(key=lambda r: (not r["current"], str(r["name"])))
+    return rows
+
+
+def _git_commit_log(repo: Path, ref: str, *, limit: int = _GIT_LOG_LIMIT) -> list[dict[str, str]]:
+    safe_ref = _validate_git_ref(ref)
+    code, out, err = _run_git(
+        repo,
+        "log",
+        f"-n{max(1, min(int(limit), 100))}",
+        "--format=%H%x00%h%x00%s%x00%an%x00%ae%x00%aI",
+        safe_ref,
+        strip_stdout=False,
+    )
+    if code != 0:
+        raise ValueError(err or "无法读取提交历史")
+    commits: list[dict[str, str]] = []
+    for ln in (out or "").splitlines():
+        parts = ln.split("\0")
+        if len(parts) < 3:
+            continue
+        commits.append(
+            {
+                "hash": parts[0].strip(),
+                "short": parts[1].strip(),
+                "subject": parts[2].strip(),
+                "author": parts[3].strip() if len(parts) > 3 else "",
+                "email": parts[4].strip() if len(parts) > 4 else "",
+                "date": parts[5].strip() if len(parts) > 5 else "",
+            }
+        )
+    return commits
+
+
+def _git_rebase_state(repo: Path) -> dict[str, Any]:
+    git_dir_code, git_dir, _ = _run_git(repo, "rev-parse", "--git-path", ".")
+    base = Path(git_dir) if git_dir_code == 0 and git_dir else repo / ".git"
+    if not base.is_absolute():
+        base = repo / base
+    in_progress = (base / "rebase-merge").is_dir() or (base / "rebase-apply").is_dir()
+    dirty = False
+    try:
+        dirty = _git_is_dirty(repo)
+    except ValueError:
+        dirty = True
+    return {"inProgress": in_progress, "dirty": dirty}
 
 
 def task_git_status(
@@ -1071,7 +1353,11 @@ def task_git_checkout(
     *,
     root_kind: Any = None,
 ) -> dict[str, Any]:
-    """Checkout a local branch in one workspace folder. Refuses dirty trees."""
+    """Checkout a local branch, or create/switch from a remote-tracking ref.
+
+    Remote refs like origin/feat/x become local feat/x via
+    ``git checkout -B feat/x --track origin/feat/x``.
+    """
     branch_name = str(branch or "").strip()
     if not branch_name or branch_name.startswith("-") or not _BRANCH_NAME_RE.match(branch_name):
         raise ValueError("无效的分支名")
@@ -1085,9 +1371,35 @@ def task_git_checkout(
     if any(ln.strip() for ln in (porcelain or "").splitlines()):
         raise ValueError("有未提交改动，无法切换分支")
 
-    code_c, _, err_c = _run_git(repo, "checkout", branch_name, timeout=8.0)
-    if code_c != 0:
-        raise ValueError(err_c or f"无法切换到 {branch_name}")
+    remote_map = {
+        str(b.get("ref") or ""): str(b.get("name") or "")
+        for remote in _git_remotes_tree(repo)
+        for b in (remote.get("branches") or [])
+        if b.get("ref")
+    }
+    if branch_name in remote_map:
+        local_name = remote_map[branch_name] or branch_name.split("/", 1)[-1]
+        local_name = _validate_git_branch_name(local_name)
+        code_c, _, err_c = _run_git(
+            repo,
+            "checkout",
+            "-B",
+            local_name,
+            "--track",
+            branch_name,
+            timeout=8.0,
+        )
+        if code_c != 0:
+            # Fallback without --track when remote config is odd.
+            code_c, _, err_c = _run_git(
+                repo, "checkout", "-B", local_name, branch_name, timeout=8.0
+            )
+        if code_c != 0:
+            raise ValueError(err_c or f"无法从远端检出 {branch_name}")
+    else:
+        code_c, _, err_c = _run_git(repo, "checkout", branch_name, timeout=8.0)
+        if code_c != 0:
+            raise ValueError(err_c or f"无法切换到 {branch_name}")
 
     status = _git_status_for_folder(folder)
     return {
@@ -1095,6 +1407,847 @@ def task_git_checkout(
         "root": root_id,
         "rootKind": kind,
         "folder": status,
+    }
+
+
+def task_git_branches(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    ref: str | None = None,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Local branch list + commit log for branch management UI."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    summary = _git_status_for_folder(folder)
+    branches = _git_local_branch_rows(repo)
+    remotes = _git_remotes_tree(repo)
+    log_ref = str(ref or "").strip() or str(summary.get("branch") or "HEAD")
+    try:
+        commits = _git_commit_log(repo, log_ref)
+    except ValueError:
+        commits = []
+    rebase = _git_rebase_state(repo)
+    return {
+        "ok": True,
+        "root": root_id,
+        "rootKind": kind,
+        "path": str(folder.get("path") or folder_path),
+        "folder": summary,
+        "branches": branches,
+        "remotes": remotes,
+        "ref": log_ref,
+        "commits": commits,
+        "rebase": rebase,
+    }
+
+
+def task_git_branch_create(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    name: str,
+    *,
+    base: str | None = None,
+    checkout: bool = True,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Create local branch Y from base X; optionally check it out."""
+    branch_name = _validate_git_branch_name(name)
+    base_ref = _validate_git_ref(base) if str(base or "").strip() else "HEAD"
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    if checkout:
+        _git_require_clean(repo)
+        code, _, err = _run_git(
+            repo, "checkout", "-b", branch_name, base_ref, timeout=8.0
+        )
+    else:
+        code, _, err = _run_git(repo, "branch", branch_name, base_ref, timeout=8.0)
+    if code != 0:
+        raise ValueError(err or f"无法创建分支 {branch_name}")
+    return task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+
+
+def task_git_branch_delete(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    name: str,
+    *,
+    delete_remote: bool = False,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Delete a non-current local branch; optionally delete origin/<name>."""
+    branch_name = _validate_git_branch_name(name)
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    code_b, current, _ = _run_git(repo, "branch", "--show-current")
+    if code_b == 0 and current and current == branch_name:
+        raise ValueError("不能删除当前分支")
+    remote_map = _git_remote_branch_map(repo)
+    has_remote = branch_name in remote_map
+    code, _, err = _run_git(repo, "branch", "-D", branch_name, timeout=8.0)
+    if code != 0:
+        raise ValueError(err or f"无法删除本地分支 {branch_name}")
+    remote_deleted = False
+    if delete_remote:
+        if not has_remote:
+            raise ValueError("远端没有同名分支")
+        code_r, _, err_r = _run_git(
+            repo,
+            "push",
+            "origin",
+            "--delete",
+            branch_name,
+            timeout=_GIT_NETWORK_TIMEOUT_SEC,
+        )
+        if code_r != 0:
+            raise ValueError(err_r or f"本地已删除，但远端删除失败：{branch_name}")
+        remote_deleted = True
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["deleted"] = branch_name
+    payload["hadRemoteSame"] = has_remote
+    payload["remoteDeleted"] = remote_deleted
+    return payload
+
+
+def task_git_branch_rename(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    old_name: str,
+    new_name: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Rename a local branch with git branch -m."""
+    src = _validate_git_branch_name(old_name)
+    dst = _validate_git_branch_name(new_name)
+    if src == dst:
+        raise ValueError("新分支名与原名相同")
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    code, _, err = _run_git(repo, "branch", "-m", src, dst, timeout=8.0)
+    if code != 0:
+        raise ValueError(err or f"无法重命名分支 {src} → {dst}")
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["renamedFrom"] = src
+    payload["renamedTo"] = dst
+    return payload
+
+
+def task_git_fetch(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """git fetch --prune for remotes."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    code, out, err = _run_git(
+        repo,
+        "fetch",
+        "--all",
+        "--prune",
+        timeout=_GIT_NETWORK_TIMEOUT_SEC,
+        strip_stdout=False,
+    )
+    if code != 0:
+        raise ValueError(err or out.strip() or "git fetch failed")
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["fetched"] = True
+    return payload
+
+
+def task_git_pull(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """git pull on the current branch."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    _git_require_clean(repo)
+    code_u, upstream, _ = _run_git(repo, "rev-parse", "--abbrev-ref", "@{upstream}")
+    if code_u != 0 or not upstream:
+        raise ValueError("当前分支未设置上游，无法 Pull")
+    code, out, err = _run_git(
+        repo, "pull", "--ff-only", timeout=_GIT_NETWORK_TIMEOUT_SEC, strip_stdout=False
+    )
+    if code != 0:
+        # retry without --ff-only if rejected? Keep ff-only for safety.
+        raise ValueError(err or out.strip() or "git pull failed")
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["pulled"] = True
+    payload["upstream"] = upstream
+    return payload
+
+
+def task_git_push(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    force: bool = False,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Push current branch to its upstream (optional --force)."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    _git_require_clean(repo)
+    code_b, branch, _ = _run_git(repo, "branch", "--show-current")
+    if code_b != 0 or not branch:
+        raise ValueError("分离头指针，无法推送")
+    code_u, upstream, _ = _run_git(repo, "rev-parse", "--abbrev-ref", "@{upstream}")
+    if code_u != 0 or not upstream:
+        raise ValueError("当前分支未设置上游，无法推送")
+    args = ["push"]
+    if force:
+        args.append("--force")
+    code, out, err = _run_git(
+        repo,
+        *args,
+        timeout=_GIT_NETWORK_TIMEOUT_SEC,
+        strip_stdout=False,
+    )
+    if code != 0:
+        raise ValueError(err or out.strip() or "git push failed")
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["pushed"] = True
+    payload["force"] = bool(force)
+    payload["upstream"] = upstream
+    payload["branch"] = branch
+    return payload
+
+
+def task_git_push_force(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Force-push current branch to its upstream (requires upstream)."""
+    return task_git_push(
+        config, root_id, folder_path, force=True, root_kind=root_kind
+    )
+
+
+def task_git_reset(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    commit: str,
+    *,
+    mode: str = "soft",
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Reset current branch to a commit (soft/mixed/hard)."""
+    target = _validate_git_ref(commit)
+    mode_norm = str(mode or "soft").strip().lower()
+    if mode_norm not in {"soft", "mixed", "hard"}:
+        raise ValueError("reset 模式无效")
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    if mode_norm != "hard":
+        # soft/mixed ok with dirty? soft with dirty can be confusing; require clean for all
+        pass
+    _git_require_clean(repo)
+    code_v, _, err_v = _run_git(repo, "rev-parse", "--verify", f"{target}^{{commit}}")
+    if code_v != 0:
+        raise ValueError(err_v or "提交不存在")
+    flag = {"soft": "--soft", "mixed": "--mixed", "hard": "--hard"}[mode_norm]
+    code, _, err = _run_git(repo, "reset", flag, target, timeout=8.0)
+    if code != 0:
+        raise ValueError(err or "git reset failed")
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["reset"] = {"mode": mode_norm, "commit": target}
+    return payload
+
+
+def task_git_rebase(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    onto: str | None = None,
+    action: str = "start",
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Start / continue / abort a rebase onto a branch."""
+    act = str(action or "start").strip().lower()
+    if act not in {"start", "continue", "abort"}:
+        raise ValueError("rebase action 无效")
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    if act == "start":
+        onto_ref = _validate_git_ref(onto) if str(onto or "").strip() else ""
+        if not onto_ref:
+            raise ValueError("请指定 rebase 目标分支")
+        _git_require_clean(repo)
+        code, out, err = _run_git(
+            repo, "rebase", onto_ref, timeout=30.0, strip_stdout=False
+        )
+    elif act == "continue":
+        code, out, err = _run_git(
+            repo,
+            "-c",
+            "core.editor=true",
+            "rebase",
+            "--continue",
+            timeout=30.0,
+            strip_stdout=False,
+        )
+    else:
+        code, out, err = _run_git(
+            repo, "rebase", "--abort", timeout=15.0, strip_stdout=False
+        )
+    rebase = _git_rebase_state(repo)
+    if code != 0:
+        payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+        payload["ok"] = False
+        payload["rebase"] = rebase
+        payload["error"] = err or out.strip() or "git rebase failed"
+        if rebase.get("inProgress"):
+            payload["conflict"] = True
+            return payload
+        raise ValueError(payload["error"])
+    payload = task_git_branches(config, root_id, folder_path, root_kind=root_kind)
+    payload["rebaseAction"] = act
+    return payload
+
+
+def _unquote_porcelain_path(raw: str) -> str:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            return bytes(text[1:-1], "utf-8").decode("unicode_escape")
+        except Exception:  # noqa: BLE001 — fall back to raw quoted text
+            return text[1:-1]
+    return text
+
+
+def _change_status_from_xy(xy: str) -> str:
+    code = (xy or "  ")[:2]
+    if code == "??":
+        return "untracked"
+    if code == "!!":
+        return "ignored"
+    if "U" in code or code in {"DD", "AA", "AU", "UA", "DU", "UD"}:
+        return "unmerged"
+    if "R" in code:
+        return "renamed"
+    if "C" in code:
+        return "copied"
+    x, y = code[0], code[1]
+    if x == "A" or y == "A":
+        return "added"
+    if x == "D" and y in {" ", "D"}:
+        return "deleted"
+    if y == "D" and x in {" ", "D"}:
+        return "deleted"
+    if x == "D" or y == "D":
+        return "modified"
+    return "modified"
+
+
+def _parse_porcelain_line(line: str) -> dict[str, Any] | None:
+    raw = line.rstrip("\n")
+    if not raw or len(raw) < 3:
+        return None
+    xy = raw[:2]
+    payload = raw[3:] if raw[2:3] == " " else raw[2:].lstrip()
+    if not payload:
+        return None
+    old_path: str | None = None
+    path = payload
+    if " -> " in payload and ("R" in xy or "C" in xy):
+        left, right = payload.split(" -> ", 1)
+        old_path = _unquote_porcelain_path(left)
+        path = _unquote_porcelain_path(right)
+    else:
+        path = _unquote_porcelain_path(payload)
+    if not path:
+        return None
+    status = _change_status_from_xy(xy)
+    if status == "ignored":
+        return None
+    entry: dict[str, Any] = {
+        "path": path,
+        "xy": xy,
+        "status": status,
+        "isDir": path.endswith("/"),
+    }
+    if old_path:
+        entry["oldPath"] = old_path
+    return entry
+
+
+def _safe_repo_relpath(repo: Path, rel: str) -> str:
+    text = str(rel or "").replace("\\", "/").strip()
+    if not text or text.startswith("/") or text.startswith("../") or "/../" in f"/{text}/":
+        raise ValueError("invalid path")
+    if text in {".", "./"}:
+        raise ValueError("invalid path")
+    repo_res = repo.resolve()
+    full = (repo / text).resolve()
+    try:
+        full.relative_to(repo_res)
+    except ValueError as exc:
+        raise ValueError("path outside repo") from exc
+    return text.rstrip("/") if not text.endswith("/") else text
+
+
+def task_git_changes(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """List changed files for one workspace Git folder (porcelain)."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    code_s, porcelain, err_s = _run_git(
+        repo, "status", "--porcelain", "-u", strip_stdout=False
+    )
+    if code_s != 0:
+        raise ValueError(err_s or "git status failed")
+    files: list[dict[str, Any]] = []
+    for ln in (porcelain or "").splitlines():
+        if not ln.strip():
+            continue
+        parsed = _parse_porcelain_line(ln)
+        if parsed:
+            files.append(parsed)
+    latest_mtime: float | None = None
+    for entry in files:
+        for key in ("path", "oldPath"):
+            rel = str(entry.get(key) or "").strip()
+            if not rel:
+                continue
+            try:
+                candidate = (repo / rel).resolve()
+                candidate.relative_to(repo.resolve())
+            except (OSError, ValueError):
+                continue
+            try:
+                mt = candidate.stat().st_mtime
+            except OSError:
+                continue
+            if latest_mtime is None or mt > latest_mtime:
+                latest_mtime = mt
+    summary = _git_status_for_folder(folder)
+    latest_iso = None
+    if latest_mtime is not None:
+        latest_iso = datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat()
+    return {
+        "root": root_id,
+        "rootKind": kind,
+        "path": str(folder.get("path") or folder_path),
+        "name": str(folder.get("name") or folder.get("path") or ""),
+        "resolved": str(repo),
+        "branch": summary.get("branch"),
+        "detached": bool(summary.get("detached")),
+        "dirtyCount": len(files),
+        "latestMtime": latest_iso,
+        "files": files,
+    }
+
+
+def task_git_diff(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    file_path: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Unified diff for one changed file relative to HEAD (or untracked as added)."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    rel = _safe_repo_relpath(repo, file_path)
+    if rel.endswith("/"):
+        return {
+            "root": root_id,
+            "rootKind": kind,
+            "path": str(folder.get("path") or folder_path),
+            "file": rel,
+            "status": "directory",
+            "binary": False,
+            "truncated": False,
+            "diff": "",
+            "error": "directory",
+        }
+
+    code_s, porcelain, err_s = _run_git(
+        repo, "status", "--porcelain", "-u", "--", rel, strip_stdout=False
+    )
+    if code_s != 0:
+        raise ValueError(err_s or "git status failed")
+    entry: dict[str, Any] | None = None
+    for ln in (porcelain or "").splitlines():
+        parsed = _parse_porcelain_line(ln)
+        if not parsed:
+            continue
+        if parsed.get("path") == rel or parsed.get("oldPath") == rel:
+            entry = parsed
+            break
+    # Also accept path that appears dirty via rename target mismatch
+    if entry is None:
+        # Fallback: allow diff if file exists or existed in HEAD
+        code_h, _, _ = _run_git(repo, "cat-file", "-e", f"HEAD:{rel}")
+        exists = (repo / rel).is_file()
+        if code_h != 0 and not exists:
+            raise ValueError("file is not changed in this repo")
+
+    status = str((entry or {}).get("status") or "modified")
+    old_path = (entry or {}).get("oldPath")
+    binary = False
+    truncated = False
+    diff_text = ""
+
+    if status == "untracked":
+        code_d, out_d, err_d = _run_git(
+            repo,
+            "diff",
+            "--no-index",
+            "--",
+            "/dev/null",
+            rel,
+            timeout=_GIT_DIFF_TIMEOUT_SEC,
+            strip_stdout=False,
+        )
+        # --no-index exits 1 when files differ
+        if code_d not in {0, 1} and not out_d:
+            raise ValueError(err_d or "git diff failed")
+        diff_text = out_d or ""
+    else:
+        args = ["diff", "HEAD", "--"]
+        if old_path and status == "renamed":
+            try:
+                safe_old = _safe_repo_relpath(repo, str(old_path))
+                args.extend([safe_old, rel])
+            except ValueError:
+                args.append(rel)
+        else:
+            args.append(rel)
+        code_d, out_d, err_d = _run_git(
+            repo,
+            *args,
+            timeout=_GIT_DIFF_TIMEOUT_SEC,
+            strip_stdout=False,
+        )
+        if code_d != 0 and not out_d:
+            raise ValueError(err_d or "git diff failed")
+        diff_text = out_d or ""
+
+    # Match git's binary marker line only — do not use `"Binary files " in text`
+    # (source files like this module contain that substring and would false-positive).
+    if "\0" in diff_text or _GIT_BINARY_DIFF_RE.search(diff_text):
+        binary = True
+        if not _GIT_BINARY_DIFF_RE.search(diff_text):
+            diff_text = "Binary files differ\n"
+
+    if len(diff_text) > _GIT_DIFF_MAX_CHARS:
+        diff_text = diff_text[:_GIT_DIFF_MAX_CHARS] + "\n\n… [truncated]\n"
+        truncated = True
+
+    return {
+        "root": root_id,
+        "rootKind": kind,
+        "path": str(folder.get("path") or folder_path),
+        "file": rel,
+        "oldPath": old_path,
+        "status": status,
+        "xy": (entry or {}).get("xy"),
+        "binary": binary,
+        "truncated": truncated,
+        "diff": diff_text,
+    }
+
+
+def _git_change_entry(repo: Path, rel: str) -> dict[str, Any] | None:
+    code_s, porcelain, err_s = _run_git(
+        repo, "status", "--porcelain", "-u", "--", rel, strip_stdout=False
+    )
+    if code_s != 0:
+        raise ValueError(err_s or "git status failed")
+    for ln in (porcelain or "").splitlines():
+        parsed = _parse_porcelain_line(ln)
+        if not parsed:
+            continue
+        if parsed.get("path") == rel or parsed.get("oldPath") == rel:
+            return parsed
+    return None
+
+
+def _build_hunk_patch(rel: str, hunk_text: str, status: str) -> str:
+    hunk = str(hunk_text or "").strip("\n")
+    if not hunk or not hunk.lstrip().startswith("@@"):
+        raise ValueError("invalid hunk")
+    hunk = hunk + "\n"
+    if status in {"untracked", "added"}:
+        return (
+            f"diff --git a/{rel} b/{rel}\n"
+            f"new file mode 100644\n"
+            f"--- /dev/null\n"
+            f"+++ b/{rel}\n"
+            f"{hunk}"
+        )
+    if status == "deleted":
+        return (
+            f"diff --git a/{rel} b/{rel}\n"
+            f"deleted file mode 100644\n"
+            f"--- a/{rel}\n"
+            f"+++ /dev/null\n"
+            f"{hunk}"
+        )
+    return (
+        f"diff --git a/{rel} b/{rel}\n"
+        f"--- a/{rel}\n"
+        f"+++ b/{rel}\n"
+        f"{hunk}"
+    )
+
+
+def task_git_discard_hunk(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    file_path: str,
+    hunk_text: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Reverse-apply one unified diff hunk onto the working tree."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    rel = _safe_repo_relpath(repo, file_path)
+    if rel.endswith("/"):
+        raise ValueError("不能丢弃目录块")
+    entry = _git_change_entry(repo, rel)
+    if entry is None:
+        raise ValueError("file is not changed in this repo")
+    status = str(entry.get("status") or "modified")
+    if status == "unmerged":
+        raise ValueError("冲突文件请先解决，再丢弃改动")
+    if status == "ignored":
+        raise ValueError("ignored file")
+
+    patch = _build_hunk_patch(rel, hunk_text, status)
+    code, _, err = _run_git(
+        repo,
+        "apply",
+        "-R",
+        "--recount",
+        "--whitespace=nowarn",
+        "-",
+        timeout=_GIT_DIFF_TIMEOUT_SEC,
+        strip_stdout=False,
+        input_text=patch,
+    )
+    if code != 0:
+        raise ValueError(err or "丢弃失败（上下文可能已变化，请刷新后重试）")
+
+    # Untracked file may become empty after reversing all adds — remove if empty leftover.
+    if status == "untracked":
+        target = repo / rel
+        if target.is_file() and target.stat().st_size == 0:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "root": root_id,
+        "rootKind": kind,
+        "path": str(folder.get("path") or folder_path),
+        "file": rel,
+        "changes": task_git_changes(
+            config, root_id, folder_path, root_kind=root_kind
+        ),
+    }
+
+
+def task_git_discard_file(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    file_path: str,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Discard all uncommitted changes for one path (tracked restore or untracked delete)."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    rel = _safe_repo_relpath(repo, file_path)
+    entry = _git_change_entry(repo, rel)
+    if entry is None and rel.endswith("/"):
+        entry = _git_change_entry(repo, rel.rstrip("/") + "/")
+    if entry is None:
+        raise ValueError("file is not changed in this repo")
+    status = str(entry.get("status") or "modified")
+    if status == "unmerged":
+        raise ValueError("冲突文件请先解决，再丢弃改动")
+    if status == "ignored":
+        raise ValueError("ignored file")
+
+    target = str(entry.get("path") or rel)
+    old_path = entry.get("oldPath")
+    err = ""
+
+    if status == "untracked":
+        clean_args = ["clean", "-fd" if entry.get("isDir") or target.endswith("/") else "-f"]
+        code, _, err = _run_git(
+            repo, *clean_args, "--", target.rstrip("/"), timeout=8.0
+        )
+        if code != 0:
+            raise ValueError(err or "丢弃未跟踪文件失败")
+    elif status == "added":
+        code, _, err = _run_git(repo, "rm", "-f", "--", target, timeout=8.0)
+        if code != 0:
+            code2, _, err2 = _run_git(repo, "clean", "-f", "--", target, timeout=8.0)
+            if code2 != 0:
+                raise ValueError(err or err2 or "丢弃新增文件失败")
+    elif status == "renamed":
+        if old_path:
+            safe_old = _safe_repo_relpath(repo, str(old_path))
+            code_o, _, err_o = _run_git(
+                repo,
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                safe_old,
+                timeout=8.0,
+            )
+            if code_o != 0:
+                code_o, _, err_o = _run_git(
+                    repo, "checkout", "HEAD", "--", safe_old, timeout=8.0
+                )
+            if code_o != 0:
+                raise ValueError(err_o or "恢复重命名源文件失败")
+        _run_git(repo, "rm", "-f", "--", target, timeout=8.0)
+        _run_git(repo, "clean", "-f", "--", target, timeout=8.0)
+    else:
+        code, _, err = _run_git(
+            repo,
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            target,
+            timeout=8.0,
+        )
+        if code != 0:
+            code, _, err = _run_git(
+                repo, "checkout", "HEAD", "--", target, timeout=8.0
+            )
+        if code != 0:
+            raise ValueError(err or "丢弃文件改动失败")
+
+    return {
+        "ok": True,
+        "root": root_id,
+        "rootKind": kind,
+        "path": str(folder.get("path") or folder_path),
+        "file": target,
+        "changes": task_git_changes(
+            config, root_id, folder_path, root_kind=root_kind
+        ),
+    }
+
+
+def task_git_commit(
+    config: dict[str, Any],
+    root_id: str,
+    folder_path: str,
+    files_raw: Any,
+    message_raw: Any,
+    *,
+    root_kind: Any = None,
+) -> dict[str, Any]:
+    """Stage selected paths and create a commit for those paths only."""
+    repo, folder, kind = _resolve_workspace_git_folder(
+        config, root_id, folder_path, root_kind=root_kind
+    )
+    message = str(message_raw or "").strip()
+    if not message:
+        raise ValueError("提交说明不能为空")
+    if "\0" in message or len(message) > 4000:
+        raise ValueError("提交说明无效")
+    if not isinstance(files_raw, list) or not files_raw:
+        raise ValueError("请选择要提交的文件")
+
+    rels: list[str] = []
+    seen: set[str] = set()
+    for item in files_raw:
+        rel = _safe_repo_relpath(repo, str(item or ""))
+        if rel.endswith("/"):
+            raise ValueError(f"不能提交目录：{rel}")
+        if rel in seen:
+            continue
+        entry = _git_change_entry(repo, rel)
+        if entry is None:
+            raise ValueError(f"不是改动文件：{rel}")
+        if entry.get("status") == "unmerged":
+            raise ValueError(f"冲突未解决：{rel}")
+        seen.add(rel)
+        rels.append(rel)
+
+    code_a, _, err_a = _run_git(repo, "add", "--", *rels, timeout=8.0)
+    if code_a != 0:
+        raise ValueError(err_a or "git add failed")
+
+    code_c, out_c, err_c = _run_git(
+        repo,
+        "commit",
+        "-m",
+        message,
+        "--",
+        *rels,
+        timeout=20.0,
+        strip_stdout=False,
+    )
+    if code_c != 0:
+        raise ValueError(err_c or out_c.strip() or "git commit failed")
+
+    summary = _git_status_for_folder(folder)
+    return {
+        "ok": True,
+        "root": root_id,
+        "rootKind": kind,
+        "path": str(folder.get("path") or folder_path),
+        "committed": rels,
+        "message": message,
+        "folder": summary,
+        "changes": task_git_changes(
+            config, root_id, folder_path, root_kind=root_kind
+        ),
     }
 
 
@@ -1108,8 +2261,6 @@ def update_task_workspace(
     root_path, kind = find_root(config, root_id, root_kind)
     if root_path is None or kind is None:
         raise ValueError("unknown folder")
-    if kind == "archive":
-        raise ValueError("归档任务不可编辑 Workspace")
     if not isinstance(folders_raw, list):
         raise ValueError("folders 必须是数组")
 
@@ -1285,15 +2436,196 @@ def _cleanup_task_dir(dest: Path) -> None:
     try:
         if not dest.exists():
             return
-        for child in dest.iterdir():
-            try:
-                if child.is_file() or child.is_symlink():
-                    child.unlink(missing_ok=True)
-            except OSError:
-                pass
-        dest.rmdir()
+        # Symlinks are removed as links (targets untouched); nested dirs ok.
+        shutil.rmtree(dest, ignore_errors=True)
     except OSError:
         pass
+
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+
+
+def templates_dir(config: dict[str, Any] | None = None) -> Path:
+    if config and isinstance(config.get("templates_dir"), Path):
+        return config["templates_dir"]
+    return TEMPLATES_DIR
+
+
+def _normalize_str_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = str(item or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def parse_template_file(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tid = str(data.get("id") or path.stem).strip()
+    if not tid:
+        return None
+    label = str(data.get("label") or tid).strip()
+    description = str(data.get("description") or "").strip()
+    artifact = str(data.get("artifact") or "").strip()
+    presets_raw = data.get("presets") if isinstance(data.get("presets"), dict) else {}
+    knowledge_raw = (
+        presets_raw.get("knowledge") if isinstance(presets_raw.get("knowledge"), dict) else {}
+    )
+    knowledge = {
+        "root": normalize_dir_raw(knowledge_raw.get("root")) or "~/knowledge",
+        "includes": _normalize_str_list(knowledge_raw.get("includes")),
+    }
+    presets = {
+        "knowledge": knowledge,
+        "toolbox": _normalize_str_list(presets_raw.get("toolbox")),
+        "repository": _normalize_str_list(presets_raw.get("repository")),
+    }
+    return {
+        "id": tid,
+        "label": label,
+        "description": description,
+        "artifact": artifact,
+        "presets": presets,
+        "path": str(path),
+    }
+
+
+def list_templates(config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    root = templates_dir(config)
+    if not root.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    try:
+        files = sorted(root.glob("*.json"), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+    for path in files:
+        parsed = parse_template_file(path)
+        if not parsed or parsed["id"] in seen:
+            continue
+        seen.add(parsed["id"])
+        items.append(parsed)
+    return items
+
+
+def public_template_summary(template: dict[str, Any]) -> dict[str, Any]:
+    presets = template.get("presets") or {}
+    knowledge = presets.get("knowledge") or {}
+    return {
+        "id": template["id"],
+        "label": template["label"],
+        "description": template.get("description") or "",
+        "artifact": template.get("artifact") or "",
+        "presets": {
+            "knowledge": {
+                "root": knowledge.get("root") or "~/knowledge",
+                "includes": list(knowledge.get("includes") or []),
+            },
+            "toolbox": list(presets.get("toolbox") or []),
+            "repository": list(presets.get("repository") or []),
+        },
+    }
+
+
+def load_template(
+    template_id: Any,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tid = str(template_id or "").strip()
+    if not tid:
+        raise ValueError("请选择模板")
+    for item in list_templates(config):
+        if item["id"] == tid:
+            return item
+    raise ValueError(f"模板不存在：{tid}")
+
+
+def apply_knowledge_links(
+    dest: Path,
+    knowledge: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Create dest/<include> → root/<include> (flat; no knowledge/ wrapper)."""
+    root_raw = normalize_dir_raw(knowledge.get("root")) or "~/knowledge"
+    includes = _normalize_str_list(knowledge.get("includes"))
+    links: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    if not includes:
+        return links, warnings
+
+    try:
+        root = expand_path(root_raw)
+    except (OSError, RuntimeError) as exc:
+        warnings.append(f"knowledge.root 无效（{root_raw}）：{exc}")
+        return links, warnings
+
+    for name in includes:
+        if "/" in name or "\\" in name or name in {".", ".."} or name.startswith("."):
+            warnings.append(f"跳过非法 knowledge include：{name}")
+            continue
+        target = (root / name).resolve()
+        if not target.exists():
+            warnings.append(f"knowledge 不存在，已跳过：{root_raw.rstrip('/')}/{name}")
+            continue
+        if not target.is_dir():
+            warnings.append(f"knowledge 不是目录，已跳过：{name}")
+            continue
+        link_path = dest / name
+        if link_path.exists() or link_path.is_symlink():
+            warnings.append(f"knowledge 目标已存在，已跳过：{name}")
+            continue
+        try:
+            os.symlink(target, link_path, target_is_directory=True)
+        except OSError as exc:
+            raise ValueError(f"创建 knowledge 软链失败（{name}）：{exc}") from exc
+        links.append(
+            {
+                "name": name,
+                "link": str(link_path),
+                "target": str(target),
+            }
+        )
+    return links, warnings
+
+
+def resolve_workspace_folder_paths(
+    raw_paths: list[str],
+    *,
+    require_exists: bool = False,
+    label: str = "路径",
+) -> tuple[list[str], list[str]]:
+    """Validate path list for workspace folders. Returns (resolved, warnings)."""
+    resolved: list[str] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        status = validate_dir_path(raw, require_exists=require_exists)
+        if not status["ok"]:
+            warnings.append(status.get("error") or f"{label}无效：{raw}")
+            continue
+        if require_exists and not status.get("exists"):
+            warnings.append(f"{label} 不存在，已跳过：{raw}")
+            continue
+        if not status.get("exists"):
+            warnings.append(f"{label} 尚不存在，已跳过：{raw}")
+            continue
+        path = str(status["resolved"])
+        if path in seen:
+            continue
+        seen.add(path)
+        resolved.append(path)
+    return resolved, warnings
 
 
 def next_task_info(config: dict[str, Any]) -> dict[str, Any]:
@@ -1338,43 +2670,19 @@ def sanitize_task_title(raw: Any) -> str:
     return title
 
 
-def _normalize_repo_inputs(repo: Any = None, repos: Any = None) -> list[str]:
-    items: list[str] = []
-    if isinstance(repos, list):
-        items.extend(str(x) for x in repos)
-    elif isinstance(repos, str) and repos.strip():
-        items.append(repos)
-    if repo is not None:
-        if isinstance(repo, list):
-            items.extend(str(x) for x in repo)
-        else:
-            text = normalize_dir_raw(repo)
-            if text:
-                items.append(text)
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        raw = normalize_dir_raw(item)
-        if not raw or raw in seen:
-            continue
-        seen.add(raw)
-        out.append(raw)
-    return out
-
-
 def create_task(
     config: dict[str, Any],
     title: Any,
-    repo: Any = None,
     *,
-    repos: Any = None,
+    template: Any = None,
     index_path: Path | None = None,
 ) -> dict[str, Any]:
     workspace: Path = config["workspace"]
     if not workspace.is_dir():
         raise ValueError(f"Workspace 不存在：{workspace}")
 
+    tmpl = load_template(template, config)
+    presets = tmpl.get("presets") or {}
     clean_title = sanitize_task_title(title)
     info = next_task_info(config)
     task_id = f"{info['nextPrefix']}-{clean_title}"
@@ -1389,33 +2697,41 @@ def create_task(
     if dest.exists():
         raise ValueError(f"任务已存在：{task_id}")
 
-    repo_raws = _normalize_repo_inputs(repo=repo, repos=repos)
-    resolved_repos: list[str] = []
-    raw_repos: list[str] = []
-    for raw in repo_raws:
-        status = validate_dir_path(raw, require_exists=True)
-        if not status["ok"]:
-            raise ValueError(status.get("error") or f"代码仓库目录无效：{raw}")
-        resolved = str(status["resolved"])
-        if resolved in resolved_repos:
-            continue
-        resolved_repos.append(resolved)
-        raw_repos.append(status["raw"])
+    toolbox_paths, toolbox_warnings = resolve_workspace_folder_paths(
+        list(presets.get("toolbox") or []),
+        label="toolbox",
+    )
+    repo_paths, repo_warnings = resolve_workspace_folder_paths(
+        list(presets.get("repository") or []),
+        label="repository",
+    )
+    warnings = [*toolbox_warnings, *repo_warnings]
 
     dest.mkdir(parents=False, exist_ok=False)
-
-    workspace_doc = build_task_code_workspace(
-        clean_title,
-        dest,
-        resolved_repos,
-    )
-
+    knowledge_links: list[dict[str, Any]] = []
     try:
+        knowledge_links, knowledge_warnings = apply_knowledge_links(
+            dest,
+            presets.get("knowledge") or {},
+        )
+        warnings.extend(knowledge_warnings)
+
+        workspace_doc = build_task_code_workspace(
+            clean_title,
+            dest,
+            repo_paths,
+            extra_folders=toolbox_paths,
+        )
         (dest / TASK_WORKSPACE_NAME).write_text(
             json.dumps(workspace_doc, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-    except OSError:
+        write_task_meta(
+            dest,
+            {"status": "active", "template": tmpl["id"]},
+            merge=False,
+        )
+    except (OSError, ValueError):
         _cleanup_task_dir(dest)
         raise
 
@@ -1428,11 +2744,15 @@ def create_task(
         "prefix": info["nextPrefix"],
         "title": clean_title,
         "path": str(dest),
+        "status": "active",
+        "rootKind": "workspace",
         "workspaceFile": str(dest / TASK_WORKSPACE_NAME),
-        "repo": resolved_repos[0] if resolved_repos else None,
-        "repoRaw": raw_repos[0] if raw_repos else None,
-        "repos": list(resolved_repos),
-        "reposRaw": list(raw_repos),
+        "template": tmpl["id"],
+        "templateLabel": tmpl.get("label") or tmpl["id"],
+        "knowledgeLinks": knowledge_links,
+        "toolbox": list(toolbox_paths),
+        "repos": list(repo_paths),
+        "warnings": warnings,
     }
 
 
@@ -1475,7 +2795,6 @@ def list_fs_dirs(raw_path: Any, config: dict[str, Any] | None = None) -> dict[st
         for key, label in (
             ("workspace", "Workspace"),
             ("knowledge", "领域知识"),
-            ("archive", "归档"),
             ("tools", "工具"),
         ):
             path = config.get(key)
@@ -1493,12 +2812,47 @@ def list_fs_dirs(raw_path: Any, config: dict[str, Any] | None = None) -> dict[st
     }
 
 
+def update_task_status(
+    config: dict[str, Any],
+    root_id: str,
+    status_raw: Any,
+    *,
+    root_kind: Any = None,
+    index_path: Path | None = None,
+) -> dict[str, Any]:
+    root_path, kind = find_root(config, root_id, root_kind)
+    if root_path is None or kind is None:
+        raise ValueError("unknown folder")
+    text = str(status_raw or "").strip().lower()
+    if text in {"deleted", "删除", "已删除"}:
+        status = "deleted"
+    elif text in {"done", "completed", "已完成"}:
+        status = "done"
+    elif text in {"active", "进行中"}:
+        status = "active"
+    else:
+        raise ValueError("status 必须是 active、done 或 deleted")
+    meta = write_task_meta(root_path, {"status": status})
+    if index_path is not None:
+        write_tasks_index(config, index_path)
+    out: dict[str, Any] = {
+        "id": root_id,
+        "name": root_id,
+        "title": task_title_from_id(root_id),
+        "status": meta["status"],
+        "rootKind": "workspace",
+        "path": str(root_path),
+    }
+    if meta.get("template"):
+        out["template"] = meta["template"]
+    return out
+
+
 def build_tasks_index(config: dict[str, Any]) -> dict[str, Any]:
     entries = list_workspace_roots(config)
     return {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "workspace": str(config["workspace"]),
-        "archive": str(config["archive"]),
         "rootPattern": config["root_pattern"],
         "entries": entries,
         "tasks": entries_to_tasks(entries),
